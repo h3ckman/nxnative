@@ -962,6 +962,9 @@ check_t_omap_mask: RUN_ENV = MTL_DEBUG_LAYER=1
 t_primitive_restart: $(OBJ_DIR)/t/t_primitive_restart.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_primitive_restart: RUN_ENV = MTL_DEBUG_LAYER=1
+t_draw_topology: $(OBJ_DIR)/t/t_draw_topology.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+check_t_draw_topology: RUN_ENV = MTL_DEBUG_LAYER=1
 t_depth16_clear: $(OBJ_DIR)/t/t_depth16_clear.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_depth16_clear: RUN_ENV = MTL_DEBUG_LAYER=1
