@@ -855,6 +855,54 @@ int main(void) { @autoreleasepool {
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&spool);
     }
 
+    // A whole build makes at most the frame's room (POOL_FRAME_BYTES) of textures no shader has read. Its limit is the largest size that may be made, and every texture of exactly
+    // that size passed it, so a scene of equal textures was uploaded in one frame. The smaller textures still all come in the first frame, wherever their IDs are
+    for (int finalized = 0; finalized < 2; finalized++) {
+        enum { NBIG = 200, NSMALL = 8, NALL = NBIG + NSMALL, ID_BASE = 1000, SLOT = 256 << 10 };
+        size_t blen = (size_t)NALL * SLOT;
+        uint8_t *bm = mmap(NULL, blen, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        CHECK(bm != MAP_FAILED, "frame limit pool mapped");
+        memset(bm, 0x33, blen);
+        pool_t bpool = {0};
+        pool_builder_t bpb = {.mem = bm, .size = blen, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&bpool, (const NVNmemoryPoolBuilder *)&bpb), "frame limit pool initialized");
+        NVNtexture *bt = calloc(NALL, sizeof *bt); uint8_t *px = malloc(SLOT); uint64_t total = 0, small = 0;
+        CHECK(bt && px, "frame limit test arrays allocated");
+        memset(px, 0x77, SLOT);
+        for (int i = 0; i < NALL; i++) {   // the smaller ones have the last IDs
+            int dim = i < NBIG ? 256 : 64;
+            NVNtextureBuilder btb = {0}; h_nvnTextureBuilderSetDefaults(&btb); h_nvnTextureBuilderSetFormat(&btb, NVN_FORMAT_RGBA8);
+            h_nvnTextureBuilderSetWidth(&btb, dim); h_nvnTextureBuilderSetHeight(&btb, dim);
+            h_nvnTextureBuilderSetStorage(&btb, (NVNmemoryPool *)&bpool, (ptrdiff_t)i * SLOT);
+            h_nvnTextureInitialize(&bt[i], &btb);
+            h_nvnTextureWriteTexels(&bt[i], NULL, &(NVNcopyRegion){0, 0, 0, dim, dim, 1}, px);
+            mtl_reg_tex(ID_BASE + i, (const tex_t *)&bt[i], NULL);
+            uint64_t size = pool_tex_size((const tex_t *)&bt[i]); total += size; if (i >= NBIG) small += size;
+        }
+        if (finalized) for (int i = 0; i < NALL; i++) h_nvnTextureFinalize(&bt[i]);
+        atomic_fetch_add(&g_reg_gen, 1);   // a change without a note: the table is built whole
+        atomic_fetch_add(&g_cur_frame, 1);
+        if (pool_room() != POOL_FRAME_BYTES) fprintf(stderr, "t_pool_notes: SKIPPED the frame limit case: the GPU memory in use leaves no whole frame's room\n");
+        else {
+            CHECK(total > POOL_FRAME_BYTES && total < 2ull * POOL_FRAME_BYTES && small < POOL_FRAME_BYTES, "the textures need two frames");
+            uint64_t ups = g_pkg_uploads; id<MTLBuffer> bt1 = table();
+            uint64_t first = g_walk_spent; int nfirst = (int)(g_pkg_uploads - ups), smalls = 0;
+            for (int i = NBIG; i < NALL; i++) smalls += entry(bt1, ID_BASE + i) != dummy_of(bt1) && g_treg[ID_BASE + i].view != NULL;
+            if (first > POOL_FRAME_BYTES) fprintf(stderr, "  first frame: %d textures, %llu KB (limit %d KB)\n", nfirst, (unsigned long long)(first >> 10), POOL_FRAME_BYTES >> 10);
+            CHECK(first <= POOL_FRAME_BYTES, finalized ? "one frame makes no more finalized textures of one size than its limit" : "one frame makes no more textures of one size than its limit");
+            CHECK(nfirst > NALL / 2 && nfirst < NALL, "and uses that limit up, leaving the rest");
+            CHECK(finalized || smalls == NSMALL, "with every smaller texture made in the first frame");
+            atomic_fetch_add(&g_cur_frame, 1); table();
+            CHECK(g_pkg_uploads - ups == NALL && g_walk_spent <= POOL_FRAME_BYTES, "the next frame makes the rest, within its own limit");
+            atomic_fetch_add(&g_cur_frame, 1); table();
+            CHECK(g_pkg_uploads - ups == NALL && snap()->left == 0, "then none is left or made twice");
+        }
+        for (int i = 0; i < NALL; i++) mtl_reg_tex(ID_BASE + i, NULL, NULL);
+        if (!finalized) for (int i = 0; i < NALL; i++) h_nvnTextureFinalize(&bt[i]);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&bpool);
+        free(bt); free(px); defer_drain(); munmap(bm, blen);
+    }
+
     defer_drain(); munmap(ma, LEN); munmap(mb, LEN); munmap(mc, LEN); munmap(md, LEN); munmap(me, LEN);
     printf("t_pool_notes: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }
