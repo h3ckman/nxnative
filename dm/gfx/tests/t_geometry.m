@@ -43,6 +43,29 @@ static void assembly(void) {
         EXPECT("quad strip arrays",12,nvn_expand_primitive(out,NULL,7,0,8,0,0));
         EXPECT("array quad strip triangles",0,memcmp(out,tris,12*sizeof *out));
     }
+    {   // a run of one vertex draws nothing, one of two draws its segment both ways, and the last run closes at the end of the list
+        uint32_t loops[]={0,1,2,99,3,99,4,5,99,99,6,7,8,9};
+        uint32_t lines[]={0,1,1,2,2,0,4,5,5,4,6,7,7,8,8,9,9,6};
+        EXPECT("line loop for geometry",18,nvn_geo_assemble(2,loops,14,1,99,out,32));
+        EXPECT("line loop for geometry, segments and restart",0,memcmp(out,lines,sizeof lines));
+        memset(out,0,sizeof out);
+        uint8_t unaligned[sizeof loops + 1];
+        memcpy(unaligned + 1, loops, sizeof loops);
+        EXPECT("line loop indexed",18,nvn_expand_primitive(out,unaligned+1,14,4,2,1,99));
+        EXPECT("indexed line loop segments",0,memcmp(out,lines,sizeof lines));
+        uint32_t triangle[]={0,1,1,2,2,0};
+        EXPECT("line loop arrays",6,nvn_expand_primitive(out,NULL,3,0,2,0,0));
+        EXPECT("array line loop segments",0,memcmp(out,triangle,sizeof triangle));
+    }
+    {   // a polygon's triangles all start at its first vertex, and fewer than three vertices draw nothing
+        uint32_t polygons[]={0,1,99,2,3,4,5,99,6,7,8};
+        uint32_t tris[]={2,3,4,2,4,5,6,7,8};
+        EXPECT("polygon for geometry",9,nvn_geo_assemble(9,polygons,11,1,99,out,32));
+        EXPECT("polygon for geometry, triangles and restart",0,memcmp(out,tris,sizeof tris));
+        memset(out,0,sizeof out);
+        EXPECT("polygon indexed",9,nvn_expand_primitive(out,(const uint8_t *)polygons,11,4,9,1,99));
+        EXPECT("indexed polygon triangles",0,memcmp(out,tris,sizeof tris));
+    }
     for(int i=0;i<32;i++) out[i]=123;
     EXPECT("short output rejected",SIZE_MAX,nvn_geo_assemble(5,a,8,1,UINT32_MAX,out,8));
     for(int i=0;i<32;i++) EXPECT("short output untouched",123,out[i]);
