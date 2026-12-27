@@ -59,6 +59,18 @@ int main(void) { @autoreleasepool {
     CHECK("physical pool", h_nvnMemoryPoolInitialize((NVNmemoryPool *)&g_phys, (const NVNmemoryPoolBuilder *)&pb));
     pb = (pool_builder_t){.size = DM_GAME_APP_POOL + (1ull << 32), .flags = NVN_MEMORY_POOL_FLAGS_VIRTUAL};
     CHECK("sparse pool", h_nvnMemoryPoolInitialize((NVNmemoryPool *)&g_sparse, (const NVNmemoryPoolBuilder *)&pb));
+    // 0. below the budget, once a frame has made all it may (POOL_FRAME_BYTES), a mapped single-level sparse texture is still uploaded in the frame that first looks at it: a bake that
+    //    samples it once would keep the blank dummy for good, as past the budget (case 4)
+    if (pool_budget_full()) fprintf(stderr, "t_pool_standin_sparse: SKIPPED case 0: the GPU memory in use is past the walk's budget\n");
+    else {
+        const tex_t *S0 = tex_1lvl(8, 11u << 20, 1024, 1024, NVN_FORMAT_BPTC_UNORM, 0, 1), *M0 = tex_at(9, 9u << 20, 0);
+        mtl_reg_tex(18, S0, NULL); mtl_reg_tex(19, M0, NULL);
+        atomic_store(&g_cur_frame, 50); (void)pool_room(); g_walk_spent = POOL_FRAME_BYTES;
+        uint64_t d0, e18 = entry(18, &d0);
+        CHECK("with the frame's limit used up, a mapped single-level sparse texture is made at once", !pool_seen(18) && g_treg[18].view && e18 == g_treg[18].view_rid && e18 != d0);
+        CHECK("and one with a mip tail waits for a later frame", !g_treg[19].view && entry(19, &d0) == d0);
+        mtl_reg_tex(18, NULL, NULL); mtl_reg_tex(19, NULL, NULL);
+    }
     id<MTLBuffer> hog = [g_dev newBufferWithLength:pool_budget() + (1u << 20) options:MTLResourceStorageModePrivate];   // past the walk's budget, as PRAGMATA is from its first scene
     CHECK("over the budget", hog && pool_budget_full());
     const tex_t *B = tex_at(0, 1u << 20, 0);
