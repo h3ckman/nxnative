@@ -276,6 +276,62 @@ static void fault_vs_concurrent_protect(size_t pg, int is_prep) {
     munmap(m, 2 * pg);
 }
 
+// A game rewriting an uploaded texture page after page takes one fault for a run of its pages, not one a page. The pages opened ahead count as written, so nothing the game writes is
+// missed; they stay inside the one upload, and stop at a page something else watches or protects, a page only partly in the upload, and a page of two pools (Senooy's fork of nxnative, 24bb75932)
+static void streaming(size_t pg) {
+    enum { N = 256 };
+    uint8_t *m = mmap(NULL, (N + 2) * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) { g_fail++; return; }
+    volatile uint8_t *v = m;
+    nvn_dirty_add_range(m, (N + 2) * pg);
+    uint64_t stamp = nvn_dirty_now(), calls = atomic_load(&g_mp_calls), faults = atomic_load(&g_faults);
+    nvn_dirty_protect_upload(m, N * pg);
+    EXPECT("one mprotect protects the upload", 1, atomic_load(&g_mp_calls) - calls);
+    nvn_dirty_protect_upload(m + N * pg, 2 * pg);
+    calls = atomic_load(&g_mp_calls);
+    v[0] = 1;
+    EXPECT("a single write leaves the next page clean", 0, nvn_dirty_since(m + pg, pg, stamp));
+    for (size_t i = 1; i < N; i++) v[i * pg] = (uint8_t)i;
+    int missed = 0;
+    for (size_t i = 0; i < N; i++) missed += !nvn_dirty_since(m + i * pg, pg, stamp);
+    EXPECT("writes in order that were missed", 0, missed);
+    EXPECT("the run does not enter the next upload", 0, nvn_dirty_since(m + N * pg, 2 * pg, stamp));
+    EXPECT("faults for 256 pages written in order", 17, atomic_load(&g_faults) - faults);
+    EXPECT("mprotect calls for them", 17, atomic_load(&g_mp_calls) - calls);
+
+    prep_write(m, N * pg); nvn_dirty_protect_upload(m, N * pg);
+    faults = atomic_load(&g_faults);
+    for (size_t i = 0; i < N; i += 2) v[i * pg]++;
+    EXPECT("every other page written: one fault each", N / 2, atomic_load(&g_faults) - faults);
+    prep_write(m, N * pg); nvn_dirty_protect(m, N * pg);
+    faults = atomic_load(&g_faults);
+    for (size_t i = 0; i < 32; i++) v[i * pg]++;
+    EXPECT("protected for another reader: one fault a page", 32, atomic_load(&g_faults) - faults);
+
+    prep_write(m, N * pg); nvn_dirty_protect_upload(m, 16 * pg);
+    nvn_dirty_protect_shadow(m + 6 * pg, pg); nvn_dirty_protect_sparse(m + 7 * pg, pg);
+    stamp = nvn_dirty_now(); v[0]++; v[pg]++;
+    EXPECT("the run stops before a watched page", 0, nvn_dirty_since(m + 6 * pg, 2 * pg, stamp));
+    prep_write(m, N * pg); nvn_dirty_protect_upload(m, 16 * pg); nvn_dirty_protect(m + 5 * pg, pg);
+    stamp = nvn_dirty_now(); v[0]++; v[pg]++;
+    EXPECT("the run stops before a page another reader protected", 0, nvn_dirty_since(m + 5 * pg, pg, stamp));
+    prep_write(m, N * pg); nvn_dirty_protect_upload(m, 16 * pg);
+    v[0]++; v[pg]++; stamp = nvn_dirty_now(); nvn_dirty_protect_upload(m, 16 * pg); v[3 * pg]++;
+    EXPECT("a page opened ahead faults again once protected again", 1, nvn_dirty_since(m + 3 * pg, pg, stamp));
+    prep_write(m, N * pg); nvn_dirty_protect_upload(m, 16 * pg); nvn_dirty_upload_split(m + 4 * pg);
+    stamp = nvn_dirty_now(); v[0]++; v[pg]++;
+    EXPECT("a run opens the rest of its image", 1, nvn_dirty_since(m + 3 * pg, pg, stamp));
+    EXPECT("and stops where the next image of the upload starts", 0, nvn_dirty_since(m + 4 * pg, pg, stamp));
+    prep_write(m, N * pg); nvn_dirty_protect_upload(m, 16 * pg - 1);
+    stamp = nvn_dirty_now(); v[0]++; v[pg]++;
+    EXPECT("a page only partly in the upload is left out", 0, nvn_dirty_since(m + 15 * pg, pg, stamp));
+    prep_write(m, N * pg); nvn_dirty_protect_upload(m, 16 * pg);
+    nvn_dirty_add_range(m + 2 * pg, pg); nvn_dirty_protect(m + 2 * pg, pg);
+    stamp = nvn_dirty_now(); v[0]++; v[pg]++;
+    EXPECT("no page of two pools is opened ahead", 0, nvn_dirty_since(m + 2 * pg, pg, stamp));
+    nvn_dirty_remove_range(m + 2 * pg);
+    nvn_dirty_remove_range(m); munmap(m, (N + 2) * pg);
+}
 int main(void) {
     crash_install();
     size_t pg = (size_t)getpagesize();
@@ -308,5 +364,6 @@ int main(void) {
     foreign_ro_on_none_page(pg);
     fault_vs_concurrent_protect(pg, 0);
     fault_vs_concurrent_protect(pg, 1);
+    streaming(pg);
     printf("t_dirty_race: %s\n", g_fail ? "FAILED" : "all passed"); return g_fail != 0;
 }

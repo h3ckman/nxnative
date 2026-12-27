@@ -11,6 +11,8 @@ void nvn_dirty_close(void);                                        // Protect th
 void nvn_dirty_open_stats(uint64_t *opened, uint64_t *changed);    // Cumulative: pages nvn_dirty_open opened, and those of them that changed while open
 int nvn_dirty_tracked(const void *addr, size_t len);
 void nvn_dirty_protect(const void *addr, size_t len);              // Set the covered pages read-only
+void nvn_dirty_protect_upload(const void *addr, size_t len);       // The same, for the storage of one packaged upload: a thread that writes it page after page may have the pages ahead opened, and counted as written, with one fault
+void nvn_dirty_upload_split(const void *addr);                    // After nvn_dirty_protect_upload: an image of the upload that is read again on its own starts at addr, so a run of writes opens no page ahead from the image before into it
 void nvn_dirty_protect_sparse(const void *addr, size_t len);       // The same, for the pages behind a placement sparse tile or whole-uploaded sparse texture: a later write to one moves nvn_dirty_sparse_writes
 uint64_t nvn_dirty_sparse_writes(void);                            // Writes so far to pages protected that way (plus shadow copy updates via nvn_dirty_note_sparse_write)
 uint64_t nvn_dirty_sparse_phys_writes(void);                       // Writes so far to physical pages armed with WATCH_SPARSE (excludes shadow copy updates)
