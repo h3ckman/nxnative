@@ -25770,8 +25770,10 @@ static uint64_t pool_room(void) {   // what this frame may still make: its share
     uint64_t left = g_walk_spent < POOL_FRAME_BYTES ? POOL_FRAME_BYTES - g_walk_spent : 0; if (room > left) room = left;
     return room;
 }
-static uint64_t pool_walk_limit(int base, int n) {   // the largest texture this walk may make: this frame's room, spent from the smallest up. UINT64_MAX while they all fit
-    uint64_t room = pool_room(), sum = 0;
+// The largest texture this walk may make: this frame's room, spent from the smallest up. UINT64_MAX while they all fit. *at_limit: how many textures of exactly that size fit in the room,
+// as a scene can hold hundreds of one size
+static uint64_t pool_walk_limit(int base, int n, uint64_t *at_limit) {
+    uint64_t room = pool_room(), sum = 0; *at_limit = 0;
     if (!room) return 0;   // no need to size a walk that can make nothing (33,024 IDs, a table lookup each)
     uint64_t *z = malloc(sizeof *z * (size_t)n); int m = 0;
     if (!z) return UINT64_MAX;
@@ -25780,7 +25782,7 @@ static uint64_t pool_walk_limit(int base, int n) {   // the largest texture this
     if (sum > room) {
         qsort(z, (size_t)m, sizeof *z, pool_size_cmp);
         limit = 0; sum = 0;
-        for (int i = 0; i < m && sum + z[i] <= room; i++) { sum += z[i]; limit = z[i]; }
+        for (int i = 0; i < m && sum + z[i] <= room; i++) { sum += z[i]; *at_limit = z[i] == limit ? *at_limit + 1 : 1; limit = z[i]; }
     }
     free(z);
     return limit;
@@ -26329,12 +26331,12 @@ static id<MTLTexture> pool_buffer_view(int tid, id<MTLTexture> t, int dpf, uint6
 // stand-in: above STAND_SPARSE_GATHER (256 KB) pool_stand returns the 1x1 transparent dummy, and below it STAND_PICK decimates level 0 to 4 KB.
 // A one-shot atlas/UI bake that samples one on its first read (e.g., Cyberpunk 2077's dynamic item icon atlas, issue #4275) permanently bakes blank
 // or smudged pixels into its cached render target. Unlike non-sparse pools where games pre-register gigabytes of unread textures (Ocarina of Time),
-// sparse virtual textures only have physical pages mapped once streamed in; upload mapped ones up front past pool_budget() under POOL_REQ_BYTES
+// sparse virtual textures only have physical pages mapped once streamed in; upload mapped ones up front past pool_budget() or the frame's POOL_FRAME_BYTES, under POOL_REQ_BYTES
 // while residency headroom is healthy (treg_sparse_notes re-notifies unmapped ones once their pages are mapped).
 enum { POOL_SINGLE_LEVEL_MAX = 16u << 20 };
 static int pool_single_level_eager(const treg_t *r, int dtt) {
     const tex_t *t = &r->t;
-    if (!g_walk_over || dtt != MTLTextureType2D || r->evicted || t->d.levels > 1 || t->d.samples > 1) return 0;
+    if (dtt != MTLTextureType2D || r->evicted || t->d.levels > 1 || t->d.samples > 1) return 0;
     if (!t->pool || !nvn_sparse_pool(t->pool)) return 0;
     if (fmt_depth(t->d.format) || (t->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))) return 0;
     int tgt = tex_reg_target(r);
@@ -26820,12 +26822,14 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
     uint64_t *e = (uint64_t *)(c + DMSH_POOL_HEAD);
     uint64_t dummy = samp ? dummy_samp_rid() : dtt == MTLTextureTypeTextureBuffer ?
         (dummy_tbuf(dpf) ? g_dummy_tbuf_rid[dpf & 3] : 0) : (dummy_tex(dtt, dpf) ? g_dummy_tex_rid[dtt % DMY_NT][dpf & 3] : 0);
-    int real = 0, gone = 0, left = 0, left_req = 0; uint64_t limit = samp ? UINT64_MAX : pool_walk_limit(base, n);
+    int real = 0, gone = 0, left = 0, left_req = 0; uint64_t at_limit = 0, limit = samp ? UINT64_MAX : pool_walk_limit(base, n, &at_limit);
     pool_ids nd = {0}, nt = {0}; ids_begin(0); ids_begin(1);
     int has_ret_trans = 0;
     if (samp) { e[0] = samp_pool_zero() ? g_samp_zero_rid : dummy; real += e[0] != dummy; }
     for (int i = samp ? 1 : 0; i < n; i++) {
-        int d = 0, t = 0; uint64_t r = pool_entry(samp, dtt, dpf, base + i, limit, &gone, &left, &left_req, &t, &d, leads ? leads + i : NULL);
+        int d = 0, t = 0, sized = limit && limit != UINT64_MAX; uint64_t spent = g_walk_spent;
+        uint64_t r = pool_entry(samp, dtt, dpf, base + i, sized && !at_limit ? limit - 1 : limit, &gone, &left, &left_req, &t, &d, leads ? leads + i : NULL);
+        if (sized && at_limit && g_walk_spent - spent == limit) at_limit--;   // one of the limit's size was made: once those that fit are, only smaller ones are
         if (d) ids_add(0, &nd, base + i);
         if (t == 1) ids_add(1, &nt, base + i);
         if (t) has_ret_trans = 1;
