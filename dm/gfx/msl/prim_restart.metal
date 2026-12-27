@@ -1,4 +1,4 @@
-// Triangle lists with restart and quad strips compacted into 32-bit indices and indirect draw arguments (nvn_mtl.m trst_run).
+// Triangle lists with restart, quad strips, line loops and polygons assembled into 32-bit list indices and indirect draw arguments (nvn_mtl.m trst_run).
 #include <metal_stdlib>
 using namespace metal;
 
@@ -8,7 +8,7 @@ struct rjob {
     device uint *args;
     uint count, shift, isz, restart, inst;
     int base;
-    uint binst, flags; // bit 0: quad strip, bit 1: restart disabled
+    uint binst, flags; // bit 0: quad strip, bit 1: restart disabled, bit 2: line loop, bit 3: polygon
 };
 
 static inline uint read_idx(device const uchar *p, uint i, uint isz, uint shift) {
@@ -29,8 +29,8 @@ kernel void prim_restart_tri(device const rjob *jobs [[buffer(0)]],
                              uint sgn [[simdgroups_per_threadgroup]]) {
     rjob j = jobs[gid];
     if (!j.count) return;
-    bool strip = (j.flags & 1u) != 0;
-    uint width = strip ? 6u : 3u;
+    bool strip = (j.flags & 1u) != 0, loop = (j.flags & 4u) != 0, polygon = (j.flags & 8u) != 0;
+    uint width = strip ? 6u : loop ? 2u : 3u;
 
     threadgroup uint vals[256];
     threadgroup int sg_max[32];
@@ -74,7 +74,18 @@ kernel void prim_restart_tri(device const rjob *jobs [[buffer(0)]],
         }
 
         uint run_pos = lr < 0 ? c_have + tid : tid - uint(lr) - 1u;
-        bool completes = !is_rst && (strip ? (run_pos >= 3u && (run_pos & 1u)) : run_pos % 3u == 2u);
+        // A loop's segment starts at each vertex and ends at the next one of its run, or at the run's first when there is none.
+        uint loop_end = 0u;
+        bool joined = false;
+        if (loop && !is_rst) {
+            uint i = base + tid, next = i + 1u;
+            if (next < j.count) {
+                loop_end = tid + 1u < n ? vals[tid + 1u] : read_idx(j.src, next, j.isz, j.shift);
+                joined = (j.flags & 2u) || loop_end != j.restart;
+            }
+            if (!joined && run_pos) { loop_end = read_idx(j.src, i - run_pos, j.isz, j.shift); joined = true; }
+        }
+        bool completes = !is_rst && (strip ? (run_pos >= 3u && (run_pos & 1u)) : loop ? joined : polygon ? run_pos >= 2u : run_pos % 3u == 2u);
 
         // Inclusive prefix-sum of emitted primitives using hardware simd_prefix_* (2 barriers instead of 16).
         uint s = simd_prefix_inclusive_sum(completes ? 1u : 0u);
@@ -98,6 +109,15 @@ kernel void prim_restart_tri(device const rjob *jobs [[buffer(0)]],
             uint c = tid >= 1 ? vals[tid - 1] : read_idx(j.src, i - 1, j.isz, j.shift);
             j.dst[o] = a; j.dst[o + 1] = b; j.dst[o + 2] = v;
             j.dst[o + 3] = a; j.dst[o + 4] = v; j.dst[o + 5] = c;
+        } else if (completes && loop) {
+            uint o = c_out + (sg_off[sg] + s - 1u) * width;
+            j.dst[o] = v; j.dst[o + 1] = loop_end;
+        } else if (completes && polygon) {
+            // The run's first vertex, the one before this and this.
+            uint i = base + tid, o = c_out + (sg_off[sg] + s - 1u) * width;
+            j.dst[o] = read_idx(j.src, i - run_pos, j.isz, j.shift);
+            j.dst[o + 1] = tid >= 1 ? vals[tid - 1] : read_idx(j.src, i - 1, j.isz, j.shift);
+            j.dst[o + 2] = v;
         } else if (completes) {
             uint v0 = tid >= 2 ? vals[tid - 2] : c_v0;
             uint v1 = tid >= 1 ? vals[tid - 1] : c_v1;
@@ -111,7 +131,7 @@ kernel void prim_restart_tri(device const rjob *jobs [[buffer(0)]],
             out_total = c_out + chunk_emit * width;
             if (is_rst) {
                 carry_have = 0;
-            } else if (strip) {
+            } else if (strip || loop || polygon) {
                 carry_have = run_pos + 1u;
             } else {
                 uint rem = (run_pos + 1u) % 3u;

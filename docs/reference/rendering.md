@@ -1850,6 +1850,15 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_primitive_restart` checks pixels with back-face culling, flat-shading provoking-vertex uniformity, pre-Apple10 `pv_mesh` GPU-written and unaligned indices, and GPU-vs-CPU index order across 256-index chunks. `t_geometry` checks the triangle order against an explicit list.
 - **Found on:** [The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition](../../dm/games/04007EF00011E001/README.md).
 
+### NVN line loops and polygons
+
+- **Symptom:** `primitive type 2 not implemented` or `primitive type 9 not implemented`; outlines or flat shapes are missing.
+- **Cause:** Metal has neither topology.
+- **Fix:** both are assembled into a list where a quad strip is: on the CPU (`nvn_expand_primitive`), or in `prim_restart.metal` when its indices have pending GPU writes. Each vertex of a run starts a segment to the next one and the last returns to the first; a run of two vertices is two segments, one of a single vertex nothing. A polygon becomes the triangle fan of its first vertex, which is also its flat one. It does not take the fans' own path, which expands indices the GPU wrote in the same submission from what the CPU sees, and does not look for restart markers in indirect draws. A wide line loop has a path of its own ([Lines wider than a pixel](#lines-wider-than-a-pixel)).
+- **Limits:** indirect arguments are read on the CPU, so a pass is split and the GPU waited for when it wrote them in the same submission, as for quad strips. With both faces culled a line loop is skipped, as every thin line is. Transform feedback captures neither shape without a geometry stage. A polygon drawn as lines shows the edges inside it.
+- **Check:** `t_draw_topology` compares pictures with the same shapes drawn as lists: arrays and 1, 2 and 4-byte indices, direct, indirect, multi- and transform feedback draws, base vertex and instances, and restart. It also compares the lists the GPU assembles around the edges of its blocks of 256 index by index.
+- **Found on:** no game; tests only.
+
 ### Restart markers in direct triangle lists
 
 - **Symptom:** bright cyan streaks across the ground and sky in MGS4’s Virtual Range, while normal distance markings and models render correctly.
