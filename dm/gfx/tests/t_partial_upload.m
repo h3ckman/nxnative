@@ -8,6 +8,7 @@ module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
+void crash_install(void);
 static int checks, failed;
 static const char *g_case = "";
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s: %s (line %d)\n", g_case, label, __LINE__); } } while (0)
@@ -24,6 +25,7 @@ static void geom(const fix_t *f, unsigned l, unsigned *w, unsigned *h, unsigned 
     *w = MAX(f->t.d.width >> l, 1u); *h = f->t.d.target == NVN_TEXTURE_TARGET_1D_ARRAY ? 1 : MAX(f->t.d.height >> l, 1u); *z = f->d3 ? MAX(f->t.d.depth >> l, 1u) : 1;
     *pitch = (size_t)((*w + f->bw - 1) / f->bw) * f->bpb; *rows = (*h + f->bh - 1) / f->bh;
 }
+static int g_stores;   // write_image stores as the game does instead of preparing the pages first
 static int g_flags, g_trim;   // the next make's texture flags; its storage ends with its texels, as nvnTextureInitialize ends it in a pool without room for the padding
 static fix_t *make(int target, NVNformat format, unsigned w, unsigned h, unsigned depth, unsigned levels, size_t source_offset) {
     static uint64_t serial = 97000;
@@ -60,8 +62,15 @@ static void write_image(fix_t *f, unsigned l, unsigned a) {
     unsigned i = img(f, l, a), w, h, z; size_t pitch, rows; geom(f, l, &w, &h, &z, &pitch, &rows);
     uint8_t *p = f->expected + f->at[i]; unsigned k = ++f->fill;
     for (size_t b = 0; b < f->len[i]; b++) p[b] = (uint8_t)(b * 131u + (b >> 8) * 17u + a * 29u + l * 71u + k * 83u);
-    dm_guest_write_prepare((uint8_t *)f->t.mem + f->lo[i], f->hi[i] - f->lo[i]);
-    CHECK(!nvn_swizzle(&f->t.d, l, a, p, (uint32_t)pitch, f->t.mem), "reference swizzle succeeds");
+    if (g_stores) {   // as the game's own code writes it: stores in address order, each page through the page-fault handler
+        uint8_t *tmp = malloc(f->t.L.size), *m = f->t.mem; memcpy(tmp, m, f->t.L.size);
+        CHECK(!nvn_swizzle(&f->t.d, l, a, p, (uint32_t)pitch, tmp), "reference swizzle succeeds");
+        for (uint64_t at = f->lo[i]; at < f->hi[i]; at += 4096) memcpy(m + at, tmp + at, MIN(4096, f->hi[i] - at));
+        free(tmp);
+    } else {
+        dm_guest_write_prepare((uint8_t *)f->t.mem + f->lo[i], f->hi[i] - f->lo[i]);
+        CHECK(!nvn_swizzle(&f->t.d, l, a, p, (uint32_t)pitch, f->t.mem), "reference swizzle succeeds");
+    }
     f->written[i] = 1;
 }
 typedef struct { fix_t *f; unsigned l, a; } wr_t;
@@ -200,7 +209,7 @@ static void cost(void) {
     drop(f);
 }
 int main(void) { @autoreleasepool {
-    mtl_init();
+    crash_install(); mtl_init();
     run("R16 array", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R16, 256, 192, 8, 1, 0);
     run("R16 array beside other data", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R16, 256, 192, 8, 1, 4096);
     run("RGBA8 array with levels", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 200, 120, 5, 6, 0);
@@ -220,6 +229,13 @@ int main(void) { @autoreleasepool {
     run("compressible RGBA8 array with levels", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 200, 120, 5, 6, 0);
     g_trim = 1; run("compressible RGBA8 array at its pool's end", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 200, 120, 5, 6, 0);
     g_flags = g_trim = 0;
+    // Pages opened ahead of a game's stores stay in the image it writes: its neighbours are not read again
+    g_stores = 1;
+    run("R16 array, stores", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R16, 512, 384, 8, 1, 0);
+    run("R16 array beside other data, stores", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R16, 512, 384, 8, 1, 4096);
+    run("RGBA8 array with levels, stores", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 512, 512, 3, 5, 0);
+    run("RGBA8 3D with levels, stores", NVN_TEXTURE_TARGET_3D, NVN_FORMAT_RGBA8, 128, 128, 32, 4, 0);
+    g_stores = 0;
     cost();
     printf("t_partial_upload: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

@@ -8798,6 +8798,17 @@ static uint8_t *pkg_written(const tex_t *t, const void *span, uint64_t since, un
     }
     return need;
 }
+// Protects a texture's storage for its upload. A game's writes in order open the pages ahead with one fault, up to the next image pkg_written reads on its own
+static void pkg_protect(const tex_t *t) {
+    nvn_dirty_protect_upload(t->mem, t->L.size);
+    uint64_t one = t->L.layer_size, layers = one ? nvn_tex_data_size(&t->L) / one : 0, lo[16]; uintptr_t pg = (uintptr_t)getpagesize(), last = 0;
+    int levels = MIN((int)t->d.levels, 16);   // pkg_written reads a texture of more levels whole
+    for (int l = 0; l < levels; l++) lo[l] = nvn_tex_level_offset(&t->d, (unsigned)l);
+    for (uint64_t y = 0; y < layers; y++) for (int l = 0; l < levels; l++) {
+        uintptr_t at = (uintptr_t)t->mem + y * one + lo[l];
+        if (at / pg != last) { last = at / pg; nvn_dirty_upload_split((const void *)at); }   // a page of small images once
+    }
+}
 // CPU snapshots of whole textures and placement tiles share the same storage hazard check. GPU uploads express this dependency through queue order instead.
 static int tex_cpu_wait(const tex_t *t) {
     uint64_t lo = (uint64_t)(uintptr_t)t->mem, hi = lo + t->L.size;
@@ -8841,7 +8852,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     g_up_sparse_untracked = 0;
     if (stamp) {   // no stamp: a one-time upload of content the CPU will not change (tex_init_fill), with no write tracking
         *stamp = nvn_dirty_now();
-        if (sparse) g_up_sparse_untracked = !nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size); else nvn_dirty_protect(t->mem, t->L.size); }
+        if (sparse) g_up_sparse_untracked = !nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size); else pkg_protect(t); }
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     size_t mbpb = rgb3 ? (size_t)rgb3 * 4u : (size_t)bpb;
     unsigned layers = (t->d.target == 4 || t->d.target == 9) ? t->d.depth : t->d.target == 8 ? 6 : t->d.target == 3 ? t->d.height : 1;   // a cube array's depth counts layer-faces (tex_desc)
@@ -8951,7 +8962,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     if (tex_cpu_wait(t) && stamp) {
         // CPU writes could have unprotected pages while we waited. Take a new stamp and protect again before snapshotting them.
         *stamp = nvn_dirty_now();
-        if (sparse) g_up_sparse_untracked = !nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size); else nvn_dirty_protect(t->mem, t->L.size);
+        if (sparse) g_up_sparse_untracked = !nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size); else pkg_protect(t);
     }
     const uint8_t *src = t->mem; uint8_t *part = NULL;
     free(spt);

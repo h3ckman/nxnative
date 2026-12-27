@@ -34,8 +34,9 @@ enum { BLK_SHIFT = 10, BLK = 1 << BLK_SHIFT, NBLK = 256, MAX_RANGE = BLK * NBLK 
 // without a fault. A stamp older than born therefore counts as written (nvn_dirty_since_cached, nvn_dirty_since_except).
 // pins: the lock-free readers (the fault hook, the host pre-write hook, the dirty checks, describe) pin a slot before they read its fields past base and end, and add_range rewrites a
 // retired slot for the next pool only once none holds it (pin). base and end are read before the pin, to pass over slots that cannot hold the address, so they are atomic
-enum { WATCH_SPARSE = 1u << 0, WATCH_SHADOW = 1u << 1 };
-typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic(_Atomic uint8_t *) watch; size_t cap; _Atomic int live, pins; _Atomic uint64_t born, max_gen, rgen; int shared_n; int big_idx; size_t prot_lo, prot_hi; uint64_t visit_gen; } range_t;   // watch: per-page watch bitmask (WATCH_SPARSE / WATCH_SHADOW); max_gen: highest page generation stamped in this range; rgen: this range's own change/lifetime counter (nvn_dirty_span_gen); shared_n/big_idx/prot_lo/prot_hi/visit_gen: under g_slot_mu
+// WATCH_AHEAD: a whole page of one packaged upload, protected for it alone and not the first of an image in it, so a write run may open it early (unprotect_run)
+enum { WATCH_SPARSE = 1u << 0, WATCH_SHADOW = 1u << 1, WATCH_AHEAD = 1u << 2 };
+typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic(_Atomic uint8_t *) watch; size_t cap; _Atomic int live, pins; _Atomic uint64_t born, max_gen, rgen; _Atomic int shared_n; _Atomic uintptr_t next_write; int big_idx; size_t prot_lo, prot_hi; uint64_t visit_gen; } range_t;   // watch: per-page watch bitmask (WATCH_SPARSE / WATCH_SHADOW); max_gen: highest page generation stamped in this range; rgen: this range's own change/lifetime counter (nvn_dirty_span_gen); shared_n/big_idx/prot_lo/prot_hi/visit_gen: under g_slot_mu
 static inline uintptr_t rb(range_t *r) { return atomic_load_explicit(&r->base, memory_order_relaxed); }
 static inline uintptr_t re(range_t *r) { return atomic_load_explicit(&r->end, memory_order_relaxed); }
 static _Atomic(range_t *) g_blk[NBLK];
@@ -501,12 +502,40 @@ static int take_page(range_t *r, uintptr_t p, uint8_t *st) {
     if (atomic_compare_exchange_strong(&r->state[p], st, PG_BUSY)) return 1;
     return *st == PG_OPEN && atomic_compare_exchange_strong(&r->state[p], st, PG_BUSY);
 }
+// A game's write faulted on page p, which the caller took BUSY. When the last fault in this range was on the page before, the game is writing the texture through: open up to RUN_PAGES
+// pages with one mprotect instead of one a fault (about 6.5 us each on an M3 Max; a 4 MB texture 1.7 ms page by page, 0.3 ms in runs). Every page opened counts as written, the ones ahead too, so no write is
+// missed. The run holds only pages (WATCH_AHEAD alone) of the one image p is in, which p's own write makes due for an upload anyway, so opening them costs no other. It never
+// waits for a page (this is a signal handler), and gives back what it took when a second pool over them appeared meanwhile, whose own state they must keep. Adapted from Senooy's fork of
+// nxnative (24bb75932). DM_NVN_DIRTY_AHEAD=0 opens one page a fault
+enum { RUN_PAGES = 16 };
+static int g_ahead = 1;   // set when the host loads (dirty_init)
+static void unprotect_run(range_t *r, uintptr_t p) {
+    uintptr_t end = p + 1, limit = (re(r) - rb(r)) >> g_shift;
+    _Atomic uint8_t *w = atomic_load_explicit(&r->watch, memory_order_acquire);
+    if (g_ahead && w && atomic_load(&r->next_write) == p && !atomic_load(&r->shared_n) && atomic_load(&w[p]) == WATCH_AHEAD) {
+        while (end < limit && end - p < RUN_PAGES) {
+            uint8_t st = PG_PROT;
+            if (atomic_load(&w[end]) != WATCH_AHEAD || !atomic_compare_exchange_strong(&r->state[end], &st, PG_BUSY)) break;
+            if (atomic_load(&w[end]) != WATCH_AHEAD) { atomic_store(&r->state[end], PG_PROT); break; }   // another reader's protection ended the run between the two
+            end++;
+        }
+        if (atomic_load(&r->shared_n)) while (end > p + 1) atomic_store(&r->state[--end], PG_PROT);
+    }
+    atomic_store(&r->next_write, end);
+    if (end == p + 1) { unprotect_page(r, p); return; }
+    mp(rb(r) + (p << g_shift), (end - p) << g_shift, PROT_READ | PROT_WRITE);
+    for (uintptr_t i = p; i < end; i++) { stamp_page(r, i); watch_note(r, i); own_note(); atomic_store(&r->state[i], PG_NONE); }
+}
 // Unprotect one page of a range: if protected, unprotect and stamp it; if another thread is changing its protection, wait for it to finish and look again -- if the other side was setting read-only, the page is PROT after the wait and still has to be unprotected
 // (an unprotect-before-write never reaches the fault handler, so it must be done here). Returns 1 = this page was protected by this module and is writable now; 0 = it was already NONE or the wait on BUSY timed out
 static int release_page(range_t *r, uintptr_t p, _Atomic uint64_t *count) {
     for (;;) {
         uint8_t st;
-        if (take_page(r, p, &st)) { unprotect_page(r, p); if (count) atomic_fetch_add(count, 1); return 1; }
+        if (take_page(r, p, &st)) {
+            if (count == &g_faults && st == PG_PROT) unprotect_run(r, p); else unprotect_page(r, p);
+            if (count) atomic_fetch_add(count, 1);
+            return 1;
+        }
         if (st != PG_BUSY) return 0;   // already NONE: either another thread just unprotected it (on_fault checks page_writable), or a read-only protection is not this module's (claiming it would loop forever)
         if (!busy_wait(r, p)) return 0;
     }
@@ -632,6 +661,7 @@ static void prep_write(void *addr, size_t len) {
 // hook table while it grew (PR #2225). With no pool registered the hooks scan an empty table, so a game that never makes one pays nothing for them
 __attribute__((constructor)) static void dirty_init(void) {
     g_pg = (uintptr_t)getpagesize(); g_shift = __builtin_ctzl(g_pg); mach_timebase_info(&g_tb);
+    const char *ahead = getenv("DM_NVN_DIRTY_AHEAD"); g_ahead = !ahead || atoi(ahead) != 0;
     dm_fault_hook_register(on_fault); dm_guest_write_prep_register(prep_write);
 }
 
@@ -735,7 +765,7 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     atomic_store_explicit(&r->born, atomic_fetch_add(&g_now, 1) + 1, memory_order_relaxed); atomic_fetch_add(&g_now, 1); atomic_fetch_add(&r->rgen, 1);   // published by the release store of live below; stamps taken from now on are past it
     int shared = 0;
     va_for_each_overlap_locked(base, end, add_shared_cb, &shared);
-    r->shared_n = shared;
+    r->shared_n = shared; atomic_store(&r->next_write, UINTPTR_MAX);
     va_index_add_locked(slot, r, base, end);
     if (slot == n) atomic_store(&g_nr, n + 1);
     atomic_store_explicit(&r->live, 1, memory_order_release);
@@ -957,6 +987,11 @@ static void protect_range_locked(range_t *r, uintptr_t lo, uintptr_t hi, uint8_t
     uintptr_t base = rb(r), p = (lo - base) >> g_shift, q = (hi - 1 - base) >> g_shift;
     if (p < r->prot_lo) r->prot_lo = p;
     if (q + 1 > r->prot_hi) r->prot_hi = q + 1;
+    // Any new protection ends the write runs over its pages, read-only already or not: its reader may have other bounds, or need the page that was written. A packaged upload then
+    // marks the whole pages it protects itself but its first, so a run never enters it from the upload before
+    int ahead = watch == WATCH_AHEAD; if (ahead) watch = 0;
+    _Atomic uint8_t *w = atomic_load(&r->watch);
+    if (w) for (uintptr_t i = p; i <= q; i++) if (atomic_load(&w[i]) & WATCH_AHEAD) atomic_fetch_and(&w[i], (uint8_t)~WATCH_AHEAD);
     if (watch) mark_watch_locked(r, p, q, watch);
     // Consecutive pages are merged into one mprotect (per-page calls reach thousands per frame on the first upload of large textures; character select page startup frame 5: 4888 calls).
     // Pages already PROT / BUSY break the consecutive run: do not protect again, and do not touch pages another thread is changing.
@@ -971,6 +1006,10 @@ static void protect_range_locked(range_t *r, uintptr_t lo, uintptr_t hi, uint8_t
         if (!took && open) {
             mp(base + (run << g_shift), (i - run) << g_shift, PROT_READ);
             if (watch) mark_watch_locked(r, run, i - 1, watch);
+            if (ahead) {
+                uintptr_t first = run + 1 + (run == p && (lo & (g_pg - 1))), last = i - (i == q + 1 && (hi & (g_pg - 1)));   // [first, last): without a page only partly in the upload
+                if (first < last) mark_watch_locked(r, first, last - 1, WATCH_AHEAD);
+            }
             for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT);
             open = 0;
         }
@@ -1023,6 +1062,7 @@ static void protect_span(const void *addr, size_t len, uint8_t watch) {
         pthread_mutex_unlock(&g_slot_mu);
         return;
     }
+    if (watch == WATCH_AHEAD) watch = 0;   // pages of more than one pool are opened one at a time
     // Every live range covering any host page of [a, end) must hold PROT so that
     // faults, pre-writes and pool retirements stamp every range and kept handles
     // never read an unstamped sibling range.
@@ -1099,6 +1139,15 @@ static void protect_span(const void *addr, size_t len, uint8_t watch) {
     pthread_mutex_unlock(&g_slot_mu);
 }
 void nvn_dirty_protect(const void *addr, size_t len) { protect_span(addr, len, 0); }
+void nvn_dirty_protect_upload(const void *addr, size_t len) { protect_span(addr, len, g_ahead ? WATCH_AHEAD : 0); }
+void nvn_dirty_upload_split(const void *addr) {
+    if (!g_ahead) return;
+    pthread_mutex_lock(&g_slot_mu);   // as marking: retirement frees the marks under it
+    range_t *r = find_span((uintptr_t)addr, 1);
+    _Atomic uint8_t *w = r ? atomic_load(&r->watch) : NULL;
+    if (w) atomic_fetch_and(&w[((uintptr_t)addr - rb(r)) >> g_shift], (uint8_t)~WATCH_AHEAD);
+    pthread_mutex_unlock(&g_slot_mu);
+}
 // As nvn_dirty_protect, for the pages behind a placement sparse tile or whole-uploaded sparse texture: a write to one of them moves nvn_dirty_sparse_writes, which nothing else moves, so its textures need no look at their tiles
 // until one is written (the page table's walk per look is what this replaces; nvn_mtl.m sparse_look)
 void nvn_dirty_protect_sparse(const void *addr, size_t len) { protect_span(addr, len, WATCH_SPARSE); }
