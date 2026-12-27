@@ -300,7 +300,7 @@ int main(void) { @autoreleasepool {
         }
     }
 
-    // Pre-Apple10 pv_mesh fallback: GPU-written and unaligned indexed quad strips must drain/read cleanly without dropping the draw.
+    // Pre-Apple10 pv_mesh fallback: GPU-written and unaligned indexed quad strips and polygons must drain/read cleanly without dropping the draw.
     {
         MTLCompileOptions *opts = [MTLCompileOptions new]; opts.languageVersion = MTLLanguageVersion3_2;
         NSString *pmsrc = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -330,11 +330,11 @@ int main(void) { @autoreleasepool {
             ppr->sh[1]->pv_lib = pvlib; ppr->sh[1]->pv_lib_state = 1;
             ppr->sh[1]->rf.pv_mask = 1; ppr->sh[1]->rf.color_known = 1; ppr->sh[1]->rf.color_mask = 1;
             prog_t ppg = {.serial = 99503}; serial_put(ppg.serial, ppr);
-            uint32_t qs[] = {0, 1, 3, 2, 99, 4, 5, 7, 6};
-            for (int mode = 0; mode < 2; mode++) {
+            static const struct { int prim; uint32_t ids[9]; const char *name; } shapes[] = {{8, {0, 1, 3, 2, 99, 4, 5, 7, 6}, "quad strip"}, {9, {0, 1, 2, 3, 99, 4, 5, 6, 7}, "polygon"}};
+            for (int k = 0; k < 2; k++) for (int mode = 0; mode < 2; mode++) {
                 // mode 0: GPU-written (pend_hits) indices; mode 1: unaligned CPU-visible 32-bit indices
                 nvn_dirty_open(mem, page * 2);
-                memcpy((uint8_t *)mem + (mode ? 2 : 0), qs, sizeof qs);
+                memcpy((uint8_t *)mem + (mode ? 2 : 0), shapes[k].ids, sizeof shapes[k].ids);
                 memset((uint8_t *)mem + page, 0, page);
                 nvn_dirty_close();
                 tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .serial = serial++};
@@ -345,12 +345,13 @@ int main(void) { @autoreleasepool {
                 R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &t; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 0);
                 S.prog = &ppg; S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.front = NVN_FRONT_FACE_CCW; S.poly.cull = NVN_FACE_BACK;
                 S.color.blend_en = 0; S.chmask.mask = 0xffff; S.restart = (p_prim_restart){1, 99};
-                if (!mode) mtl_sub_copy((uint64_t)mem, (uint64_t)mem + page, sizeof qs);
-                p_draw_idx di = {.prim = 8, .count = 9, .itype = 2, .ibuf = (uint64_t)mem + (mode ? 2 : page), .instances = 1};
+                if (!mode) mtl_sub_copy((uint64_t)mem, (uint64_t)mem + page, sizeof shapes[k].ids);
+                p_draw_idx di = {.prim = shapes[k].prim, .count = 9, .itype = 2, .ibuf = (uint64_t)mem + (mode ? 2 : page), .instances = 1};
                 uint64_t before_draws = g_pvm_draws;
                 draw(NULL, &di);
-                CHECK(g_pvm_draws == before_draws + 1, mode ? "pv_mesh unaligned quad strip encoded" : "pv_mesh GPU-written quad strip encoded");
-                CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "pv_mesh quad strip completes");
+                char what[64]; snprintf(what, sizeof what, "pv_mesh %s %s", mode ? "unaligned" : "GPU-written", shapes[k].name);
+                CHECK(g_pvm_draws == before_draws + 1, what);
+                CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), what);
                 uint8_t px[32 * 16 * 4];
                 [out getBytes:px bytesPerRow:32 * 4 fromRegion:MTLRegionMake2D(0, 0, 32, 16) mipmapLevel:0];
                 int good = 1;
@@ -358,7 +359,7 @@ int main(void) { @autoreleasepool {
                     int lit = (x >= 2 && x < 11) || (x >= 21 && x < 30);
                     good &= (px[(y * 32 + x) * 4] > 127) == lit;
                 }
-                CHECK(good, mode ? "pv_mesh unaligned quad strip pixels" : "pv_mesh GPU-written quad strip pixels");
+                CHECK(good, what);
                 mtl_tex_release(&t);
             }
             g_pv_hw = save_pv_hw;
