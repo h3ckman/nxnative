@@ -40850,6 +40850,7 @@ static int rt_depth_preattach_try(p_set_rt *out_super) {
     const prog_t *bst[5]; memcpy(bst, S.bst, sizeof bst);
     int sw_seen = prog_swrites(cur_pr);
     int draws = 0, unb = 0;
+    int bound_ok = 0;   // the bound programs passed bst_splits_sub_rt: they hold for every draw up to the next bind
     int can_unb = unb_on(), can_ubd = ubd_on(), can_sub = rtsub_on();
     const char *saved_diff = g_rt_diff;
     op_hdr hq; const void *aq;
@@ -40861,9 +40862,11 @@ static int rt_depth_preattach_try(p_set_rt *out_super) {
         switch (hq.op) {
             case OP_BIND_PROGRAM:
                 bst_apply_bind(bst, aq);
+                bound_ok = 0;
                 break;
             case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW:
-                if (++draws > 32 || bst_splits_sub_rt(bst)) goto bail;
+                if (++draws > 32 || (!bound_ok && bst_splits_sub_rt(bst))) goto bail;
+                bound_ok = 1;
                 break;
             case OP_SET_RT: {
                 const p_set_rt *r = aq;
