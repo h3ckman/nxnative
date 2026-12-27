@@ -588,6 +588,32 @@ int main(void) { @autoreleasepool {
             g_exec_next = NULL;
             CHECK(pre == 0, "case 9a: non-bindless GMEM on upcoming [C, D] draw refuses preattach upfront");
         }
+        // Draws to [C] between the opening draw and [C, D]: a program bound after an earlier draw counts for the draws that follow it, also when the one bound last is harmless.
+        for (int gmem = 0; gmem < 2; gmem++) {
+            chain tail_mid = {0};
+            program(&tail_mid, &s_pg_z1_red, 3);
+            triangle(&tail_mid);
+            triangle(&tail_mid);
+            program(&tail_mid, gmem ? &s_pg_gmem_green : &s_pg_z0_green, 3);
+            triangle(&tail_mid);
+            program(&tail_mid, &s_pg_z1_red, 3);
+            triangle(&tail_mid);
+            emit(&tail_mid, OP_SET_RT, &rt_cdm, sizeof rt_cdm);
+            program(&tail_mid, &s_pg_z0_green, 3);
+            triangle(&tail_mid);
+            emit(&tail_mid, OP_END, NULL, 0);
+            state_reset();
+            memset(&R, 0, sizeof R);
+            R.rt = rt_c; R.has_rt = 1;
+            S.prog = &s_pg_z1_red;
+            S.bst[0] = S.bst[1] = &s_pg_z1_red;
+            g_exec_next = tail_mid.p;
+            p_set_rt out_super = {0};
+            int pre = rt_depth_preattach_try(&out_super);
+            g_exec_next = NULL;
+            CHECK(pre == (gmem ? 0 : expect_allow), gmem ? "case 9a: GMEM bound between two harmless [C] draws refuses preattach"
+                                                         : "case 9a: harmless programs bound between [C] draws allow preattach");
+        }
 
         // 9b: Real replay [C] -> [C, D] with non-bindless SBUFP: disjoint merges, overlapping splits.
         for (int overlap = 0; overlap < 2; overlap++) {
