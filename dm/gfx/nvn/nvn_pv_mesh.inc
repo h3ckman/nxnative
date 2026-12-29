@@ -233,7 +233,7 @@ static int pv_mesh_wanted(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     if (pv_hw() || !pr || !pr->sh[0] || !pr->sh[1] || !pr->sh[1]->rf.pv_mask) return 0;
     if (pr->sh[2] || pr->sh[3] || pr->sh[4] || S.rast_discard || S.tf_on) return 0;
     int prim = dw ? dw->prim : di->prim;
-    return pvm_prim_ok(prim) || prim == 8;
+    return pvm_prim_ok(prim) || prim == 8 || prim == 9;
 }
 
 // High bits packed into mdx.metal's `words` for GPU-driven indirect pv_mesh draws (0 when not a pv_mesh draw).
@@ -343,39 +343,39 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
 
     uint32_t draw_cnt = (uint32_t)(dw ? dw->count : di->count);
     uint64_t ib_gpu = 0, ib_guest = di ? di->ibuf : 0, ib_len = 0, ib_pgen = 0, ib_vgen = 0;
-    int strip = prim == 8;
-    if (strip) {
+    int assembled = nvn_prim_assembled(prim);
+    if (assembled) {
         // The mesh shader accepts triangle lists. It needs the exact group
         // count here, so finish pending index writes before CPU assembly.
         const uint8_t *src = NULL;
         if (di) {
             uint64_t bytes = (uint64_t)di->count << di->itype;
-            if (!di->ibuf || bytes > UINT64_MAX - di->ibuf) PVM_NO("quad strip index address out of range");
+            if (!di->ibuf || bytes > UINT64_MAX - di->ibuf) PVM_NO("quad strip or polygon index address out of range");
             sub_haz_span(di->ibuf, bytes, SUB_HAZ_BUF_READ | SUB_HAZ_SPARSE);
             src = index_cpu_view_(di, 1);
             if (!src) {
                 int drained = 0;
                 if (geo_index_wait(di->ibuf, bytes) && !geo_sync_cpu(&drained))
-                    PVM_NO("quad strip indices still pending");
+                    PVM_NO("quad strip or polygon indices still pending");
                 if (!nvn_host_readable(di->ibuf, bytes))
-                    PVM_NO("quad strip indices not host-readable");
+                    PVM_NO("quad strip or polygon indices not host-readable");
                 src = (const uint8_t *)(uintptr_t)di->ibuf;
             }
         }
-        draw_cnt = quad_strip_expand_cpu(dw, di, src, &ib_gpu);
+        draw_cnt = prim_assemble_from(dw, di, src, &ib_gpu);
         ib_guest = 0; isz = 4; prim = 4; restart = 0;
     }
     uint32_t groups_x = 0, instances = 0;
     if (!ia) {
         uint32_t nprims = pvm_nprims(prim, draw_cnt);
         instances = (uint32_t)(dw ? dw->instances : di->instances);
-        if (strip && !instances) instances = 1;
+        if (assembled && !instances) instances = 1;
         if (!nprims || !instances) return 1;
         groups_x = (nprims + P - 1u) / P;
     }
     if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(pr, di);
 
-    if (di && !strip) {
+    if (di && !assembled) {
         if (ia) {
             // Indirect indexed draw: firstIndex/count live on GPU, so resolve with MTL_LEN_UNKNOWN (matching draw_issue)
             // to build a contiguous sparse REACH_SPAN or promote a chunked big pool instead of clamping to one segment/chunk.
@@ -393,9 +393,9 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         .ind = 0,
         .itype = isz,
         .prim = (uint32_t)prim,
-        .first = dw && !strip ? (uint32_t)dw->first : 0u,
+        .first = dw && !assembled ? (uint32_t)dw->first : 0u,
         .count = draw_cnt,
-        .base_vertex = di ? di->base_vertex : strip ? dw->first : 0,
+        .base_vertex = di ? di->base_vertex : assembled ? dw->first : 0,
         .base_instance = (uint32_t)(dw ? dw->base_instance : di->base_instance),
         .restart = (uint32_t)restart,
         .ri = restart ? S.restart.index : 0u,
@@ -406,7 +406,7 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         uint32_t words = (dw ? 4u : 5u) | extra;
         int mi = dw ? dw->mdi_i : di->mdi_i;
         // A sparse index buffer past its first Metal buffer: draw from the indices mdx_run_core compacts (sib_plan / sib_plan_range), as native draws do
-        int sp = di && !strip && di->itype >= 1 && ib_is_sparse(di->ibuf);
+        int sp = di && !assembled && di->itype >= 1 && ib_is_sparse(di->ibuf);
         uint64_t kb = sp ? di->ibuf : 0, out = 0, sib_ig = 0; uint8_t kt = sp ? (uint8_t)di->itype : 0;
         if (g_mdx_range_out && g_mdx_range_words == words) {
             out = g_mdx_range_out;

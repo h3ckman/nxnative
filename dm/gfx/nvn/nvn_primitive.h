@@ -1,4 +1,4 @@
-// Expand lists, fans, quads and quad strips into triangle lists, respecting NVN primitive restart.
+// Expand triangle lists, fans, quads, quad strips and polygons into triangle lists and line loops into line lists, respecting NVN primitive restart.
 #pragma once
 #include <stdint.h>
 #include <string.h>
@@ -14,6 +14,15 @@ static inline void nvn_quad_strip_emit(uint32_t *out, uint32_t a, uint32_t b, ui
     out[3] = a; out[4] = d; out[5] = c;
 }
 
+// Line loops (2), quad strips (8) and polygons (9) are always assembled into a list, on the CPU or in prim_restart.metal, from direct arguments.
+static inline int nvn_prim_assembled(int primitive) { return primitive == 2 || primitive == 8 || primitive == 9; }
+static inline uint32_t nvn_assembled_min(int primitive) { return primitive == 2 ? 2 : primitive == 8 ? 4 : 3; }   // the fewest vertices that draw something
+static inline size_t nvn_assembled_max_indices(int primitive, size_t count) {
+    if (count < nvn_assembled_min(primitive)) return 0;
+    if (primitive == 2) return count * 2;   // a segment starts at each vertex of a loop
+    return (primitive == 8 ? nvn_quad_strip_triangles(count) : count - 2) * 3;
+}
+
 static inline uint32_t nvn_expand_primitive(uint32_t *out, const uint8_t *src, uint32_t count,
                                            unsigned bytes, unsigned primitive, int restart, uint32_t restart_index) {
     uint32_t used = 0, have = 0, first = 0, previous = 0, quad[4];
@@ -23,8 +32,16 @@ static inline uint32_t nvn_expand_primitive(uint32_t *out, const uint8_t *src, u
         else if (bytes == 1) index = src[i];
         else if (bytes == 2) { uint16_t value; memcpy(&value, src + (size_t)i * 2, 2); index = value; }
         else memcpy(&index, src + (size_t)i * 4, 4);
-        if (restart && index == restart_index) { have = 0; continue; }
-        if (primitive == 6) {
+        if (restart && index == restart_index) {
+            if (primitive == 2 && have >= 2) { out[used++] = previous; out[used++] = first; }
+            have = 0; continue;
+        }
+        if (primitive == 2) {
+            if (!have) first = index;
+            else { out[used++] = previous; out[used++] = index; }
+            previous = index;
+            if (have < 2) have++;
+        } else if (primitive == 6 || primitive == 9) {   // a polygon is the fan of its first vertex, which is also its flat one
             if (!have) first = index;
             else if (have >= 2) { out[used++] = first; out[used++] = previous; out[used++] = index; }
             previous = index;
@@ -45,5 +62,6 @@ static inline uint32_t nvn_expand_primitive(uint32_t *out, const uint8_t *src, u
             }
         }
     }
+    if (primitive == 2 && have >= 2) { out[used++] = previous; out[used++] = first; }
     return used;
 }

@@ -34550,7 +34550,7 @@ static ixc_ent g_ixc[IXC_MAX]; static int g_ixc_n; static uint64_t g_ixc_epoch, 
 // The kernels: dm/gfx/msl/ixc.metal
 static int ixc_wanted(const p_draw *dw, const p_draw_idx *di) {
     if (dw) return dw->ind && (dw->prim == 6 || dw->prim == 7);
-    return di->ind && di->prim != 8 && (di->prim == 6 || di->prim == 7 || di->itype == 0) && !big_ind_should_resolve(di->ibuf);
+    return di->ind && !nvn_prim_assembled(di->prim) && (di->prim == 6 || di->prim == 7 || di->itype == 0) && !big_ind_should_resolve(di->ibuf);
 }
 static const ixc_ent *ixc_find(const p_draw *dw, const p_draw_idx *di) {
     if (g_ixc_epoch != g_wr_epoch || g_ixc_sub != g_sub_serial) return NULL;
@@ -34633,7 +34633,7 @@ static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
 typedef struct { uint64_t ibuf; int32_t count; uint64_t gpu; } wide_ent;   // gpu: the 16-bit indices in the frame arena (0: not widened)
 static wide_ent g_wide[WIDE_MAX]; static int g_wide_n; static uint64_t g_wide_epoch, g_wide_sub, g_wide_runs, g_wide_draws, g_wide_splits, g_wide_wr = ~0ull;
 // The kernel wide_u8: dm/gfx/msl/wide.metal
-static int wide_wanted(const p_draw_idx *di) { return !di->ind && di->itype == 0 && di->prim != 6 && di->prim != 7 && di->prim != 8 && di->count > 0 && !(di->prim == 4 && S.restart.on && S.restart.index < 256u) && pend_hits(di->ibuf, (uint64_t)di->count); }
+static int wide_wanted(const p_draw_idx *di) { return !di->ind && di->itype == 0 && di->prim != 6 && di->prim != 7 && !nvn_prim_assembled(di->prim) && di->count > 0 && !(di->prim == 4 && S.restart.on && S.restart.index < 256u) && pend_hits(di->ibuf, (uint64_t)di->count); }
 static const wide_ent *wide_find(const p_draw_idx *di) {
     if (g_wide_epoch != g_wr_epoch || g_wide_sub != g_sub_serial) return NULL;
     for (int i = 0; i < g_wide_n; i++) if (g_wide[i].ibuf == di->ibuf && g_wide[i].count == di->count) return &g_wide[i];
@@ -35066,15 +35066,15 @@ static void trst_note_write(uint64_t dst, uint64_t n, int advance) {
     }
     if (advance) g_trst_epoch++;
 }
-// Quad strips always need assembly, even with restart disabled. Keep disabled
+// Line loops, quad strips and polygons always need assembly, even with restart disabled. Keep disabled
 // distinct from every possible 32-bit marker in the batch key.
 static inline uint64_t trst_restart(p_prim_restart rst) { return rst.on ? rst.index : UINT64_MAX; }
 static inline size_t trst_capacity(int prim, uint32_t count) {
-    return prim == 8 ? nvn_quad_strip_triangles(count) * 3 : count;
+    return nvn_prim_assembled(prim) ? nvn_assembled_max_indices(prim, count) : count;
 }
 static inline int trst_active_for(const p_draw_idx *di, p_prim_restart rst) {
     if (!di || di->ind || di->mdi_cnt || di->count <= 0 || (unsigned)di->itype > 2) return 0;
-    if (di->prim == 8) return di->count >= 4 && trst_capacity(8, di->count) <= UINT32_MAX / 4u;
+    if (nvn_prim_assembled(di->prim)) return (uint32_t)di->count >= nvn_assembled_min(di->prim) && trst_capacity(di->prim, di->count) <= UINT32_MAX / 4u;
     if (di->prim != 4 || !rst.on) return 0;
     unsigned isz = 1u << di->itype;
     return (uint64_t)rst.index < (1ull << (8u * isz));
@@ -35202,7 +35202,7 @@ static const trst_ent *trst_run(const p_draw_idx *di) {
         id<MTLBuffer> ob; size_t oo = arena_alloc(ib_bytes + 32, &ob);
         uint64_t dst = ob.gpuAddress + oo, args = dst + ib_bytes;
         jp[k] = (rjob){src & ~15ull, dst, args, (uint32_t)e->count, (uint32_t)(src & 15ull), 1u << e->itype, (uint32_t)e->restart,
-                       e->inst, e->base, e->binst, (e->prim == 8 ? 1u : 0u) | (e->restart == UINT64_MAX ? 2u : 0u)};
+                       e->inst, e->base, e->binst, (e->prim == 8 ? 1u : 0u) | (e->restart == UINT64_MAX ? 2u : 0u) | (e->prim == 2 ? 4u : 0u) | (e->prim == 9 ? 8u : 0u)};
         e->gpu = dst; e->args = args;
     }
     id<MTL4ComputeCommandEncoder> ce = dispatch_enc(); [ce setArgumentTable:at]; [ce setComputePipelineState:ps];
@@ -35212,7 +35212,7 @@ static const trst_ent *trst_run(const p_draw_idx *di) {
     args_dirty_all();
     g_trst_draws += (uint64_t)nj; if (g_trst_wr == ~0ull) g_trst_wr = g_vbuf_write_epoch;
     PD("T %llu restart compact ib=%#llx count=%d jobs=%d", g_stat_pass, (unsigned long long)(di ? di->ibuf : g_trst[n0].ibuf), di ? di->count : g_trst[n0].count, nj);
-    if (!g_trst_runs++) MLOG("primitive assembly on GPU: first time, %d draws (triangle lists with restart or quad strips)", nj);
+    if (!g_trst_runs++) MLOG("primitive assembly on GPU: first time, %d draws (triangle lists with restart, quad strips, line loops or polygons)", nj);
     else if (g_trst_runs % 3600 == 0) MLOG("primitive assembly on GPU: %llu times, %llu draws, render pass split %llu times", (unsigned long long)g_trst_runs, (unsigned long long)g_trst_draws, (unsigned long long)g_trst_splits);
     return di ? &g_trst[n0] : NULL;
 }
@@ -35877,7 +35877,7 @@ static void mdx_note_update(const uint8_t *p, uint64_t dst, uint64_t n) {
     }
 }
 static int mdx_wanted(const p_draw *dw, const p_draw_idx *di) {
-    if ((dw ? dw->prim : di->prim) == 8) return 0;
+    if (nvn_prim_assembled(dw ? dw->prim : di->prim)) return 0;
     if (dw) return dw->mdi_cnt && !ixc_wanted(dw, NULL);
     if (ixc_wanted(NULL, di)) return 0;
     return di->mdi_cnt || (di->ind && di->itype >= 1 && ib_is_sparse(di->ibuf));
@@ -36464,24 +36464,25 @@ static void lc_push(void); static void lc_resolve_stage(NvShader *sh, int st); s
 static int geo_drawing(void) { return g_geo_program != nil || g_geo_mesh.on; }
 #include "nvn_tess.inc"   // patches: vertex capture -> hull kernel -> domain as the vertex stage
 #include "nvn_wline.inc"   // lines wider than a pixel: a quad per segment
-// Host-visible strips, including DrawArrays, share the expansion with the
+// Line loops, quad strips and polygons from the indices at src (none for DrawArrays), also for the
 // per-vertex mesh fallback. The draw applies first/base vertex after assembly.
-static uint32_t quad_strip_expand_cpu(const p_draw *dw, const p_draw_idx *di, const uint8_t *src, uint64_t *gpu) {
+static uint32_t prim_assemble_from(const p_draw *dw, const p_draw_idx *di, const uint8_t *src, uint64_t *gpu) {
+    int prim = dw ? dw->prim : di->prim;
     uint32_t n = dw ? (uint32_t)dw->count : (uint32_t)di->count;
-    size_t cap = trst_capacity(8, n);
+    size_t cap = nvn_assembled_max_indices(prim, n);
     if (!cap) return 0;
     __unsafe_unretained id<MTLBuffer> buf;
     arena_at at = arena_take_u((cap * 4 + 15) & ~(size_t)15, &buf);
     *gpu = at.gpu;
-    return nvn_expand_primitive((uint32_t *)(void *)at.cpu, src, n, di ? 1u << di->itype : 0, 8, di && S.restart.on, S.restart.index);
+    return nvn_expand_primitive((uint32_t *)(void *)at.cpu, src, n, di ? 1u << di->itype : 0, (unsigned)prim, di && S.restart.on, S.restart.index);
 }
-static uint32_t quad_strip_cpu(const p_draw *dw, const p_draw_idx *di, uint64_t *gpu) {
+static uint32_t prim_assemble(const p_draw *dw, const p_draw_idx *di, uint64_t *gpu) {
     const uint8_t *src = di ? index_cpu_view_(di, 1) : NULL;
     if (di && !src) {
-        RED_ONCE(204, "quad strip: cannot read or convert indices at %#llx", (unsigned long long)di->ibuf);
+        RED_ONCE(204, "primitive %d: cannot read or convert indices at %#llx", di->prim, (unsigned long long)di->ibuf);
         return 0;
     }
-    return quad_strip_expand_cpu(dw, di, src, gpu);
+    return prim_assemble_from(dw, di, src, gpu);
 }
 #include "nvn_pv_mesh.inc"   // pre-Apple10 LDTRAM per-vertex attributes: single-pass Metal 3 mesh fallback
 static int pv_mesh_drawing(void) { return g_pvm.on; }
@@ -37580,13 +37581,13 @@ static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim,
             RED_ONCE(22, "indirect indexed draw skipped: index buffer %#llx is in no memory pool (pass %llu)%s", (unsigned long long)di->ibuf, (unsigned long long)g_stat_pass, nb); }
         else { MTLIndexType ty = di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
             enc_r_draw_indexed_indirect(en, mp, ty, ig, il, mdx ? mdx : ag); if (mdx && chain && di->mdi_cnt) mdx_chain(di->mdi_cnt, di->mdi_i, mp, ty, ig, il); }
-    } else if (prim == 8) {
+    } else if (nvn_prim_assembled(prim)) {
         if (di && trst_prepared(tr)) {
             enc_r_draw_indexed_indirect(en, mp, MTLIndexTypeUInt32, tr->gpu, trst_capacity(prim, di->count) * 4, tr->args);
             return;
         }
         uint64_t gpu = 0;
-        uint32_t count = quad_strip_cpu(dw, di, &gpu);
+        uint32_t count = prim_assemble(dw, di, &gpu);
         int instances = dw ? dw->instances : di->instances;
         if (count) enc_r_draw_indexed(en, mp, count, MTLIndexTypeUInt32, gpu, (NSUInteger)count * 4,
                                      instances > 0 ? instances : 1, dw ? dw->first : di->base_vertex, dw ? dw->base_instance : di->base_instance);
@@ -37832,10 +37833,11 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (__builtin_expect(ia && (passdump() || indlog > 0), 0)) { if (indlog > 0) indlog--; draw_indlog_cold(ia, di); }
     p_draw arr_direct;
     p_draw_idx ind_direct;
-    if (__builtin_expect(!g_geo_program && (dw ? dw->prim : di->prim) == 8, 0)) {
-        // Resolve indirect arguments before sizing the strip. The index data
+    int kind = dw ? dw->prim : di->prim;
+    if (__builtin_expect(!g_geo_program && nvn_prim_assembled(kind), 0)) {
+        // Resolve indirect arguments before sizing the list. The index data
         // itself can stay GPU-side, including custom restart and odd runs.
-        if (di && (unsigned)di->itype > 2) { RED_ONCE(205, "invalid quad strip index type %d", di->itype); return; }
+        if (di && (unsigned)di->itype > 2) { RED_ONCE(205, "primitive %d: invalid index type %d", kind, di->itype); return; }
         if (ia) {
             uint64_t cnt = dw ? dw->mdi_cnt : di->mdi_cnt;
             uint64_t arg_bytes = dw ? 16 : 20;
@@ -37845,12 +37847,12 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
             int drained = 0;
             if (dw) { arr_direct = *dw; dw = &arr_direct; }
             else { ind_direct = *di; di = &ind_direct; }
-            if (geo_indirect_args(dw ? &arr_direct : NULL, di ? &ind_direct : NULL, &drained, "quad strip") <= 0) return;
+            if (geo_indirect_args(dw ? &arr_direct : NULL, di ? &ind_direct : NULL, &drained, kind == 2 ? "line loop" : kind == 8 ? "quad strip" : "polygon") <= 0) return;
             g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
         }
         int count = dw ? dw->count : di->count;
-        if (count < 4) return;
-        if (trst_capacity(8, count) > UINT32_MAX / 4u) { RED_ONCE(206, "quad strip too large (%d vertices)", count); return; }
+        if (count < (int)nvn_assembled_min(kind)) return;
+        if (trst_capacity(kind, count) > UINT32_MAX / 4u) { RED_ONCE(206, "primitive %d too large (%d vertices)", kind, count); return; }
     }
     if (__builtin_expect(!g_geo_program && di && di->ind && big_ind_should_resolve(di->ibuf), 0)) {
         int r = big_ind_resolve(di, &ind_direct);
@@ -38307,8 +38309,8 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     MTLPrimitiveType mp;
     if (g_wl.on) mp = MTLPrimitiveTypeTriangle;   // a wide line's quads (nvn_wline.inc)
     else switch (prim) {
-        case 0: mp = MTLPrimitiveTypePoint; break; case 1: mp = MTLPrimitiveTypeLine; break; case 3: mp = MTLPrimitiveTypeLineStrip; break;
-        case 4: case 6: case 7: case 8: mp = MTLPrimitiveTypeTriangle; break; case 5: mp = MTLPrimitiveTypeTriangleStrip; break;   // 6 triangle fan, 7 quads, 8 quad strip: expanded into triangle lists
+        case 0: mp = MTLPrimitiveTypePoint; break; case 1: case 2: mp = MTLPrimitiveTypeLine; break; case 3: mp = MTLPrimitiveTypeLineStrip; break;
+        case 4: case 6: case 7: case 8: case 9: mp = MTLPrimitiveTypeTriangle; break; case 5: mp = MTLPrimitiveTypeTriangleStrip; break;   // 2 line loop: a line list; 6 triangle fan, 7 quads, 8 quad strip, 9 polygon: triangle lists
         default: { static int n; if (n++ < 8) MLOG("[RED] primitive type %d not implemented (vertex %s hull %s domain %s fragment %s; draw skipped)", prim, pr->sh[0] ? pr->sh[0]->key : "-",
                                                     pr->sh[3] ? pr->sh[3]->key : "-", pr->sh[4] ? pr->sh[4]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"); }
             PD("Z %llu draw skipped: primitive type %d", g_stat_pass, prim); return;
