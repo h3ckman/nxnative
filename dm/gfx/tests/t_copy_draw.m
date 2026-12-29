@@ -1,5 +1,5 @@
 // Texture-to-texture copies that Metal's blit cannot do and the host draws (copy_t2t_draw): a destination region past the level's edge, integer formats, multisample
-// sources, and planes of 3D textures. Every case fills the destination with a known value first and compares the whole level after, so a pixel outside the region that
+// sources, and planes of 3D textures; and the copies a blit makes past the edge. Every case fills the destination with a known value first and compares the whole level after, so a pixel outside the region that
 // changed fails it too. The expected values are written out by hand.
 // t_copy_draw N runs case N, t_copy_draw count prints how many there are.
 #include "../nvn/nvn_mtl.m"
@@ -144,7 +144,7 @@ static void edge_layers(void) {   // two layers of an array, level 1 (4x4) of an
     same(d, 1, 2, (uint8_t[]){0xee,0xee,0xee,0xee, 0xee,0xee,0xee,0xee, 0xee,0xee,0x41,0x41, 0xee,0xee,0x41,0x41}, 1, "second layer, scaled past the edges of level 1");
     for (int z = 0; z < 3; z++) unchanged(d, 0, z, 0xdd, 1, "level 0 stays");
 }
-static void edge_depth(void) {   // a depth buffer twice the size at (2, 2)
+static void edge_depth(void) {   // a depth buffer twice the size at (1, 1)
     tex_t *s = make(T2D, NVN_FORMAT_DEPTH32F, 2, 2, 1, 1, 1), *d = make(T2D, NVN_FORMAT_DEPTH32F, 4, 4, 1, 1, 1);
     float old[16]; for (int i = 0; i < 16; i++) old[i] = 1;
     put(s, 0, 0, (float[]){.125f,.25f, .5f,.75f}, 4); put(d, 0, 0, old, 4);
@@ -159,6 +159,125 @@ static void edge_depth_stencil(void) {
     copy(s, (box){0,0,0,2,2,1}, d, (box){1,1,0,4,4,1}, 0);
     same_aspect(d, 0, 0, (float[]){1,1,1,1, 1,.125f,.125f,.25f, 1,.125f,.125f,.25f, 1,.5f,.5f,.75f}, 4, MTLBlitOptionDepthFromDepthStencil, "depth of a depth-stencil texture scaled past the edges");
     same_aspect(d, 0, 0, (uint8_t[]){0xee,0xee,0xee,0xee, 0xee,1,1,2, 0xee,1,1,2, 0xee,3,3,4}, 1, MTLBlitOptionStencilFromDepthStencil, "stencil scaled past the edges");
+}
+static void edge_linear(void) {   // four times the width from -2, filtered: the pixels' centres are 0.625, 0.875, 1.125 and 1.375 texels in, between the texels' own at 0.5 and 1.5
+    tex_t *s = make(T2D, NVN_FORMAT_R8, 2, 1, 1, 1, 1), *d = make(T2D, NVN_FORMAT_R8, 4, 2, 1, 1, 1); put(s, 0, 0, (uint8_t[]){0,200}, 1); fill(d, 0, 0, 0xee, 1);
+    copy(s, (box){0,0,0,2,1,1}, d, (box){-2,1,0,8,4,1}, LINEAR);
+    same(d, 0, 0, (uint8_t[]){0xee,0xee,0xee,0xee, 25,75,125,175}, 1, "scaled past the edges with a linear filter");
+}
+static void edge_fraction(void) {   // 5 texels over 8 pixels from -1 (0.625 a pixel): the pixels' centres are 0.9375, 1.5625, 2.1875, 2.8125, 3.4375 and 4.0625 texels in
+    tex_t *s = make(T2D, NVN_FORMAT_R8, 5, 1, 1, 1, 1), *d = make(T2D, NVN_FORMAT_R8, 6, 1, 1, 1, 1); put(s, 0, 0, (uint8_t[]){10,11,12,13,14}, 1); fill(d, 0, 0, 0xee, 1);
+    copy(s, (box){0,0,0,5,1,1}, d, (box){-1,0,0,8,1,1}, 0);
+    same(d, 0, 0, (uint8_t[]){10,11,12,12,13,14}, 1, "scaled by a fraction past both edges");
+}
+static void edge_last_layer(void) {   // three layers from layer 1 of 2: one is inside
+    tex_t *s = make(TARR, NVN_FORMAT_R8, 2, 2, 3, 1, 1), *d = make(TARR, NVN_FORMAT_R8, 4, 4, 2, 1, 1);
+    for (int z = 0; z < 3; z++) put(s, 0, z, (uint8_t[]){10*z+1,10*z+2, 10*z+3,10*z+4}, 1);
+    fill(d, 0, 0, 0xee, 1); fill(d, 0, 1, 0xee, 1);
+    copy(s, (box){0,0,0,2,2,3}, d, (box){0,0,1,4,4,3}, 0);
+    unchanged(d, 0, 0, 0xee, 1, "layer 0 stays"); same(d, 0, 1, (uint8_t[]){1,1,2,2, 1,1,2,2, 3,3,4,4, 3,3,4,4}, 1, "the layer inside is drawn");
+}
+// ---- The same past the edge at the same size and format, which a blit copies ----
+static void blit_right_bottom(void) {
+    tex_t *d = r8_dst(); copy(r8_src(), (box){0,0,0,4,4,1}, d, (box){2,1,0,4,4,1}, 0);
+    same(d, 0, 0, (uint8_t[]){0xee,0xee,0xee,0xee, 0xee,0xee,0x01,0x02, 0xee,0xee,0x11,0x12, 0xee,0xee,0x21,0x22}, 1, "copied past the right and bottom edges");
+}
+static void blit_negative(void) {
+    tex_t *d = r8_dst(); copy(r8_src(), (box){1,0,0,3,4,1}, d, (box){-1,-2,0,3,4,1}, 0);
+    same(d, 0, 0, (uint8_t[]){0x23,0x24,0xee,0xee, 0x33,0x34,0xee,0xee, 0xee,0xee,0xee,0xee, 0xee,0xee,0xee,0xee}, 1, "copied to a negative offset");
+}
+static void blit_last_layer(void) {   // three layers from layer 1 of 2, and past the right edge
+    tex_t *s = make(TARR, NVN_FORMAT_R8, 2, 2, 3, 1, 1), *d = make(TARR, NVN_FORMAT_R8, 2, 2, 2, 1, 1);
+    for (int z = 0; z < 3; z++) put(s, 0, z, (uint8_t[]){10*z+1,10*z+2, 10*z+3,10*z+4}, 1);
+    fill(d, 0, 0, 0xee, 1); fill(d, 0, 1, 0xee, 1);
+    copy(s, (box){0,0,0,2,2,3}, d, (box){1,0,1,2,2,3}, 0);
+    unchanged(d, 0, 0, 0xee, 1, "layer 0 stays"); same(d, 0, 1, (uint8_t[]){0xee,1, 0xee,3}, 1, "the layer inside is copied");
+}
+static void blit_volume(void) {   // planes 0 to 2 to planes -1 to 1 of 2, one row down
+    tex_t *s = make(T3D, NVN_FORMAT_R8, 2, 2, 3, 1, 1), *d = make(T3D, NVN_FORMAT_R8, 2, 2, 2, 1, 1);
+    for (int z = 0; z < 3; z++) put(s, 0, z, (uint8_t[]){10*z+1,10*z+2, 10*z+3,10*z+4}, 1);
+    fill(d, 0, 0, 0xee, 1); fill(d, 0, 1, 0xee, 1);
+    copy(s, (box){0,0,0,2,2,3}, d, (box){0,1,-1,2,2,3}, 0);
+    same(d, 0, 0, (uint8_t[]){0xee,0xee, 11,12}, 1, "plane 1 into plane 0"); same(d, 0, 1, (uint8_t[]){0xee,0xee, 21,22}, 1, "plane 2 into plane 1");
+}
+static void blit_depth_plane(void) {   // the depth of a depth-stencil texture into a depth one, through a buffer
+    tex_t *s = make(T2D, NVN_FORMAT_DEPTH32F_STENCIL8, 2, 2, 1, 1, 1), *d = make(T2D, NVN_FORMAT_DEPTH32F, 2, 2, 1, 1, 1);
+    transfer(s, 0, 0, (float[]){.125f,.25f, .5f,.75f}, 4, 1, MTLBlitOptionDepthFromDepthStencil); put(d, 0, 0, (float[]){1,1, 1,1}, 4);
+    copy(s, (box){0,0,0,2,2,1}, d, (box){1,-1,0,2,2,1}, 0);
+    same(d, 0, 0, (float[]){1,.5f, 1,1}, 4, "the depth plane copied past the edges");
+}
+static void blit_bits(void) {   // through a format view
+    tex_t *s = make(T2D, NVN_FORMAT_RG16UI, 2, 1, 1, 1, 1), *d = make(T2D, NVN_FORMAT_R32UI, 2, 1, 1, 1, 1);
+    put(s, 0, 0, (uint16_t[]){0x1234,0x5678, 0xffff,0x0001}, 4); fill(d, 0, 0, 0xee, 4);
+    copy(s, (box){0,0,0,2,1,1}, d, (box){1,0,0,2,1,1}, 0);
+    same(d, 0, 0, (uint32_t[]){0xeeeeeeeeu,0x56781234u}, 4, "RG16UI to R32UI past the edge keeps the bits");
+}
+// BC1 blocks (8 bytes for 4x4 pixels) of level 0, each filled with one byte value
+static void blocks(tex_t *t, uint8_t *v, int upload) {
+    id<MTLTexture> mt = serial_get(t->serial); NSUInteger bw = (mt.width + 3) / 4, bh = (mt.height + 3) / 4;
+    id<MTLBuffer> buf = [g_dev newBufferWithLength:bw * bh * 8 options:MTLResourceStorageModeShared]; uint8_t *p = buf.contents;
+    if (upload) for (NSUInteger i = 0; i < bw * bh; i++) memset(p + i * 8, v[i], 8);
+    id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder]; MTLSize size = MTLSizeMake(mt.width, mt.height, 1);
+    if (upload) [b copyFromBuffer:buf sourceOffset:0 sourceBytesPerRow:bw * 8 sourceBytesPerImage:bw * bh * 8 sourceSize:size toTexture:mt destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+    else [b copyFromTexture:mt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:size toBuffer:buf destinationOffset:0 destinationBytesPerRow:bw * 8 destinationBytesPerImage:bw * bh * 8];
+    [b endEncoding]; completed(cb);
+    if (!upload) for (NSUInteger i = 0; i < bw * bh; i++) { v[i] = p[i * 8]; for (int k = 1; k < 8; k++) CHECK(p[i * 8 + k] == v[i], "a block is whole"); }
+}
+static void blit_blocks(int sw, int dw, box sr, box dr, const uint8_t *want, const char *label) {   // block (x, y) of the source holds 1 + x + 16 y
+    tex_t *s = make(T2D, NVN_FORMAT_RGBA_DXT1, sw, sw, 1, 1, 1), *d = make(T2D, NVN_FORMAT_RGBA_DXT1, dw, dw, 1, 1, 1); uint8_t in[64], old[64], got[64]; int n = (sw + 3) / 4, m = (dw + 3) / 4;
+    for (int i = 0; i < n * n; i++) in[i] = (uint8_t)(1 + i % n + 16 * (i / n));
+    memset(old, 0xee, sizeof old); blocks(s, in, 1); blocks(d, old, 1);
+    copy(s, sr, d, dr, 0); blocks(d, got, 0);
+    int bad = memcmp(got, want, (size_t)(m * m)) != 0; CHECK(!bad, label);
+    if (bad) for (int i = 0; i < m * m; i++) fprintf(stderr, "%s%02x want %02x%s", i % m ? "  " : "  got ", got[i], want[i], i % m == m - 1 ? "\n" : "");
+}
+static void blit_bc(void) { blit_blocks(8, 8, (box){0,0,0,8,8,1}, (box){4,-4,0,8,8,1}, (uint8_t[]){0xee,0x11, 0xee,0xee}, "blocks copied past the edges"); }
+static void blit_bc_partial(void) {   // 10x10 pixels are 3x3 blocks, the last ones cut by the edge: a region of whole blocks from a level of the same size, then from a larger one
+    static const uint8_t all[] = {0x01,0x02,0x03, 0x11,0x12,0x13, 0x21,0x22,0x23};
+    blit_blocks(10, 10, (box){0,0,0,12,12,1}, (box){0,0,0,12,12,1}, all, "whole blocks between levels that end in a part of one");
+    blit_blocks(16, 10, (box){0,0,0,12,12,1}, (box){0,0,0,12,12,1}, all, "whole blocks into a level that ends in a part of one");
+    blit_blocks(16, 10, (box){0,0,0,16,16,1}, (box){4,4,0,16,16,1}, (uint8_t[]){0xee,0xee,0xee, 0xee,0x01,0x02, 0xee,0x11,0x12}, "blocks past the edge of a level that ends in a part of one");
+}
+// ---- Destinations in storage the CPU reads: the copy reaches it too ----
+enum { POOL_SIZE = 1 << 16 };
+static tex_t *stored(int target, int format, int w, int h, int depth) {   // every byte 0xee, written by the CPU
+    void *mem; if (posix_memalign(&mem, (size_t)getpagesize(), POOL_SIZE)) exit(2);
+    memset(mem, 0xee, POOL_SIZE);
+    pool_t *pool = calloc(1, sizeof *pool); *pool = (pool_t){.magic = MAGIC('P','O','O','L'), .mem = mem, .size = POOL_SIZE, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    mtl_pool_add(mem, POOL_SIZE); nvn_dirty_add_range(mem, POOL_SIZE);
+    tex_t *t = calloc(1, sizeof *t); static uint64_t serial = 989900;
+    t->magic = MAGIC('T','E','X',0); t->serial = ++serial; t->pool = pool; t->mem = mem;
+    t->d = (nvn_texdesc){.target = target, .format = format, .width = (uint32_t)w, .height = (uint32_t)h, .depth = (uint32_t)depth, .levels = 1, .samples = 1};
+    nvn_tex_layout(&t->d, &t->L); mtl_tex_init(t); mtl_tex_cpu_written(t);
+    return t;
+}
+static void same_stored(tex_t *t, int z, const void *want, size_t bytes, const char *label) {
+    uint8_t got[4096]; size_t row = t->d.width * bytes, n = row * t->d.height; int vol = t->d.target == T3D;
+    NVNcopyRegion r = {0, 0, vol ? z : 0, (int)t->d.width, (int)t->d.height, 1}; mtl_read_texels(t, 0, vol ? 0 : (unsigned)z, &r, got, row, n);
+    int bad = memcmp(got, want, n) != 0; CHECK(!bad, label);
+    if (bad) for (size_t i = 0; i < n; i++) fprintf(stderr, "%s%02x want %02x%s", i % row ? "  " : "  got ", got[i], ((const uint8_t *)want)[i], i % row == row - 1 ? "\n" : "");
+}
+static void stored_edge(void) {
+    tex_t *d = stored(T2D, NVN_FORMAT_R8, 4, 4, 1); copy(r8_src(), (box){0,0,0,4,4,1}, d, (box){1,2,0,8,8,1}, 0);
+    same_stored(d, 0, (uint8_t[]){0xee,0xee,0xee,0xee, 0xee,0xee,0xee,0xee, 0xee,0x01,0x01,0x02, 0xee,0x01,0x01,0x02}, 1, "scaled past the edges, in storage");
+    d = stored(T2D, NVN_FORMAT_R8, 4, 4, 1); copy(r8_src(), (box){0,0,0,4,4,1}, d, (box){-2,-2,0,8,8,1}, 0);
+    same_stored(d, 0, (uint8_t[]){0x12,0x12,0x13,0x13, 0x12,0x12,0x13,0x13, 0x22,0x22,0x23,0x23, 0x22,0x22,0x23,0x23}, 1, "scaled from a negative offset, in storage");
+}
+static void stored_blit(void) {
+    tex_t *d = stored(T2D, NVN_FORMAT_R8, 4, 4, 1); copy(r8_src(), (box){0,0,0,4,4,1}, d, (box){2,-1,0,4,4,1}, 0);
+    same_stored(d, 0, (uint8_t[]){0xee,0xee,0x11,0x12, 0xee,0xee,0x21,0x22, 0xee,0xee,0x31,0x32, 0xee,0xee,0xee,0xee}, 1, "copied past the edges, in storage");
+}
+static void stored_last_layer(void) {   // two layers from layer 1 of 2
+    tex_t *s = make(TARR, NVN_FORMAT_R8, 2, 2, 2, 1, 1), *d = stored(TARR, NVN_FORMAT_R8, 4, 4, 2); put(s, 0, 0, (uint8_t[]){1,2, 3,4}, 1); put(s, 0, 1, (uint8_t[]){5,6, 7,8}, 1);
+    uint8_t old[16]; memset(old, 0xee, sizeof old);
+    copy(s, (box){0,0,0,2,2,2}, d, (box){0,0,1,4,4,2}, 0);
+    same_stored(d, 0, old, 1, "layer 0 stays, in storage"); same_stored(d, 1, (uint8_t[]){1,1,2,2, 1,1,2,2, 3,3,4,4, 3,3,4,4}, 1, "the layer inside, in storage");
+}
+static tex_t *volume3(int format);
+static void stored_last_plane(void) {   // three planes from plane 1 of 2: one is inside
+    tex_t *d = stored(T3D, NVN_FORMAT_R16, 2, 2, 2);
+    copy(volume3(NVN_FORMAT_R8), (box){0,0,0,2,2,3}, d, (box){0,0,1,2,2,3}, 0);
+    same_stored(d, 0, (uint16_t[]){0xeeee,0xeeee, 0xeeee,0xeeee}, 2, "plane 0 stays, in storage"); same_stored(d, 1, (uint16_t[]){257,2*257, 3*257,4*257}, 2, "the plane inside, in storage");
 }
 // ---- Integer formats ----
 static void int_scaled(void) {   // a linear filter flag does not blend integers
@@ -317,6 +436,16 @@ static void volume_past_last_plane(void) {   // three planes from plane 1 of 2: 
     same(d, 0, 1, (uint16_t[]){257,2*257, 3*257,4*257}, 2, "the plane inside is drawn"); unchanged(d, 0, 0, 0xee, 2, "plane 0 stays");
 }
 
+// Planes outside a 3D source repeat its first and last, as texels outside its rows and columns do
+static void volume_src_outside(void) {
+    int formats[2] = {NVN_FORMAT_R8, NVN_FORMAT_R8UI};
+    for (int i = 0; i < 2; i++) {
+        tex_t *s = volume3(formats[i]), *d = make(TARR, formats[i], 2, 2, 5, 1, 1); for (int z = 0; z < 5; z++) fill(d, 0, z, 0xee, 1);
+        copy(s, (box){0,0,-1,2,2,5}, d, (box){0,0,0,2,2,5}, MX);
+        same(d, 0, 0, (uint8_t[]){2,1, 4,3}, 1, "the plane before the first"); same(d, 0, 1, (uint8_t[]){2,1, 4,3}, 1, "the first plane");
+        same(d, 0, 3, (uint8_t[]){22,21, 24,23}, 1, "the last plane"); same(d, 0, 4, (uint8_t[]){22,21, 24,23}, 1, "the plane after the last");
+    }
+}
 static void volume_packaged(void) {
     tex_t *d = make_as(1, T3D, NVN_FORMAT_R16, 2, 2, 2, 1, 1); fill(d, 0, 0, 0xee, 2); fill(d, 0, 1, 0xee, 2);
     CHECK(!(((id<MTLTexture>)serial_get(d->serial)).usage & MTLTextureUsageRenderTarget), "the destination starts without render-target use");
@@ -338,9 +467,12 @@ static void host_edge_refused(void) {
 static const struct { const char *name; void (*run)(void); } cases[] = {
 #define CASE(f) {#f, f}
     CASE(edge_right_bottom), CASE(edge_mirror), CASE(edge_mirror_y), CASE(edge_negative), CASE(edge_negative_part), CASE(edge_outside), CASE(edge_layers), CASE(edge_depth), CASE(edge_depth_stencil),
+    CASE(edge_linear), CASE(edge_fraction), CASE(edge_last_layer),
+    CASE(blit_right_bottom), CASE(blit_negative), CASE(blit_last_layer), CASE(blit_volume), CASE(blit_depth_plane), CASE(blit_bits), CASE(blit_bc), CASE(blit_bc_partial),
+    CASE(stored_edge), CASE(stored_blit), CASE(stored_last_layer), CASE(stored_last_plane),
     CASE(int_scaled), CASE(int_mirror), CASE(int_narrow_unsigned), CASE(int_narrow_signed), CASE(int_narrow_32), CASE(int_packed), CASE(int_widen), CASE(int_same_size_bits), CASE(int_packaged), CASE(int_float_refused),
     CASE(ms_same_size), CASE(ms_two_samples), CASE(ms_corner_format), CASE(ms_scaled_clip), CASE(ms_layer), CASE(ms_uint), CASE(ms_depth), CASE(ms_depth_stencil), CASE(ms_destination_refused),
-    CASE(volume_dst), CASE(volume_dst_whole_level), CASE(volume_src), CASE(volume_src_linear), CASE(volume_to_volume), CASE(volume_uint), CASE(volume_past_last_plane), CASE(volume_packaged),
+    CASE(volume_dst), CASE(volume_dst_whole_level), CASE(volume_src), CASE(volume_src_linear), CASE(volume_to_volume), CASE(volume_uint), CASE(volume_past_last_plane), CASE(volume_src_outside), CASE(volume_packaged),
     CASE(volume_same_size_bits), CASE(host_edge_refused),
 };
 int main(int argc, char **argv) { @autoreleasepool {
