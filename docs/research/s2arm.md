@@ -13,6 +13,8 @@ A study of what [S2Arm](https://github.com/jhaizhou-ops/S2Arm), another engine t
 
 The code was only read. Nothing was built, run or measured for this page.
 
+**Since then:** three of the four bugs are fixed on `custom`: [picture copies](../reference/rendering.md#copies-a-blit-cannot-do-drawn), [the depth-settings cache](../reference/rendering.md#depth-stencil-states-keyed-by-what-metal-gets) and [one-sample textures](../reference/rendering.md#textures-of-0-and-1-samples-over-the-same-storage). Sections 1 to 3 describe the code before those fixes. Still open: 64-bit shader math ([3.7](#37-bug-in-ours-shader-math-that-is-thrown-away)).
+
 Contents: [the answer](#1-the-answer), [what to adopt](#2-what-to-adopt-ranked), [the top 15](#3-the-top-15-in-detail), [the hybrid question](#4-should-the-fork-become-a-hybrid), [what not to take](#5-what-not-to-take-and-what-ours-does-better), [coverage](#6-coverage).
 
 How to read the claims:
