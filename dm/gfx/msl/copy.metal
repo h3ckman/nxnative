@@ -20,7 +20,7 @@ struct DS { float d [[depth(any)]]; uint s [[stencil]]; };
 fragment DS fsds(V in [[stage_in]], depth2d<float> t [[texture(0)]], texture2d<uint> ts [[texture(1)]], constant float4 *p [[buffer(0)]]) {
   float2 st = p[0].xy + (in.p.xy - p[1].xy) * p[0].zw; DS o; o.d = t.read(uint2(st)); o.s = ts.read(uint2(st)).r; return o; }
 // The sources a sampler cannot read as fs does. C: the same arguments, then the values an integer destination's channels hold at most (a signed one's least is -top - 1)
-// and the plane of a 3D source. Texels outside the source level repeat its edge, as the sampler's clamp does
+// and the plane of a 3D source (one it has: copy_t2t_draw clamps it). Texels outside the source level repeat its edge, as the sampler's clamp does
 struct C { float2 from, step, to, size, lo, hi; uint4 top; uint plane; };
 static uint2 texel(float4 p, constant C &c) { return uint2(clamp(c.from + (p.xy - c.to) * c.step, float2(0), c.size - 1)); }
 // Integers are read exactly and clamped to the destination's range (what Vulkan's vkCmdBlitImage defines for a narrower format)
