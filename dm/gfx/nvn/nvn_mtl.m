@@ -39742,8 +39742,9 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
 }
 
 // Texture copies a blit cannot do -- a format change, a scaled region or a mirrored one (MIRROR_X / MIRROR_Y) (Link's Awakening converts its 1408x792 RG11B10F scene to RGBA16F every frame; Super Mario 3D World scales 1920x1080 to 1280x720
-// when leaving the title): one render pass per layer that draws the source region into the destination region, nearest or (LINEAR_FILTER) bilinear. Float, unorm and sRGB formats only, 2D / 2D array,
-// destinations that can be render targets; anything else returns 0 and keeps the red line. Depth (Depth32Float / Depth32Float_Stencil8 / Depth16Unorm into the same format; Kirby Air Riders halves a 4096x4096 Depth16Unorm shadow map) is drawn by writing depth from the fragment shader,
+// when leaving the title): one render pass per layer or 3D plane that draws the source region into the destination region, nearest or (LINEAR_FILTER) bilinear. Float, unorm and sRGB formats
+// convert into each other; an integer format only into one of the same signedness, read exactly and clamped to its range (copy_t2t_fmts). A multisample colour source is averaged, an integer or
+// depth one gives its sample 0. The destination has one sample and can be a render target; anything else returns 0 and keeps the red line. Depth (Depth32Float / Depth32Float_Stencil8 / Depth16Unorm into the same format; Kirby Air Riders halves a 4096x4096 Depth16Unorm shadow map) is drawn by writing depth from the fragment shader,
 // always nearest, and stencil is written from the fragment shader too ([[stencil]] export, read through an X32_Stencil8 view of the source). Link's Awakening halves its depth-stencil buffer twice
 // (1920x1080 → 960x540 → 480x270) and its depth-of-field mask pass only writes where stencil bit 1 is clear: with the stencil left as the new texture's undefined content, the mask kept its
 // clear value 1.0 (full blur) everywhere and the whole picture was out of focus. Without a stencil view the stencil is cleared to 0 instead
@@ -39757,58 +39758,88 @@ static int fmt_int_or_ds(MTLPixelFormat f) {
         default: return 0;
     }
 }
-// flags: the copy's NVN_COPY_FLAGS_MIRROR_X_BIT / _Y_BIT, and the host's own COPY_T2T_SQUARE, COPY_T2T_EDGE and COPY_T2T_CLAMP (no NVN copy flags: the guest's copies pass only the bits they check).
+// flags: the copy's NVN_COPY_FLAGS_MIRROR_X_BIT / _Y_BIT, and the host's own COPY_T2T_SQUARE, COPY_T2T_EDGE, COPY_T2T_CLAMP and COPY_T2T_CLIP (no NVN copy flags: the guest's copies pass only the bits they check).
 // COPY_T2T_SQUARE draws each colour channel squared keeping its sign, c * |c| (copy.metal fsq: an upscaler's square-rooted input into linear colour, up_mfx_encode).
 // COPY_T2T_EDGE (colour, unmirrored) copies the source region 1:1 to the destination's origin, and the rest of the destination region, a band right of and below it, repeats the
 // region's last column and row (the source coordinates clamped to the region's texel centres): the input of a MetalFX scaler made for a box larger than the content (up_mfx_encode).
 // Only the destination region's pixels are rendered (the pass's render area), and their old content is not loaded: every one of them is drawn
 // COPY_T2T_CLAMP keeps bilinear samples inside the source region while scaling it to the destination (DLSS fallback).
-enum { COPY_T2T_SQUARE = 1 << 30, COPY_T2T_EDGE = 1 << 29, COPY_T2T_CLAMP = 1 << 28 };
+// COPY_T2T_CLIP (the guest's copies) draws the part of a destination region that is inside its level, each pixel from where the whole regions map it; without it such a region returns 0
+enum { COPY_T2T_SQUARE = 1 << 30, COPY_T2T_EDGE = 1 << 29, COPY_T2T_CLAMP = 1 << 28, COPY_T2T_CLIP = 1 << 27 };
+static int pf_int_kind(MTLPixelFormat f);
+// Whether a draw converts colour format s into d: integers have no defined conversion to or from the others, nor to the other signedness
+static int copy_t2t_fmts(MTLPixelFormat s, MTLPixelFormat d) {
+    if (!fmt_int_or_ds(s) && !fmt_int_or_ds(d)) return 1;
+    return pf_int_kind(s) && pf_int_kind(s) == pf_int_kind(d);
+}
+// The largest value of each channel of an integer format (a signed one's smallest is -max - 1)
+static void int_chan_max(MTLPixelFormat f, uint32_t m[4]) {
+    if (pf_int_kind(f) == 1) { uint_chan_masks(f, m); return; }
+    uint32_t top = f == MTLPixelFormatR8Sint || f == MTLPixelFormatRG8Sint || f == MTLPixelFormatRGBA8Sint ? INT8_MAX : f == MTLPixelFormatR16Sint || f == MTLPixelFormatRG16Sint || f == MTLPixelFormatRGBA16Sint ? INT16_MAX : INT32_MAX;
+    for (int c = 0; c < 4; c++) m[c] = top;
+}
+// The part of r inside a w x h level: 0 when there is none
+static int region_inside(const NVNcopyRegion *r, NSUInteger w, NSUInteger h, NVNcopyRegion *in) {
+    int64_t x0 = MAX(r->xoffset, 0), y0 = MAX(r->yoffset, 0), x1 = MIN((int64_t)r->xoffset + r->width, (int64_t)w), y1 = MIN((int64_t)r->yoffset + r->height, (int64_t)h);
+    if (x1 <= x0 || y1 <= y0) return 0;
+    *in = *r; in->xoffset = (int)x0; in->yoffset = (int)y0; in->width = (int)(x1 - x0); in->height = (int)(y1 - y0);
+    return 1;
+}
+// copy.metal's fragment functions: for each kind of colour (pf_int_kind) from a 2D, a 3D and a multisample source, then depth and depth with stencil, each 2D and multisample, then COPY_T2T_SQUARE
+enum { CF_VOLUME = 1, CF_MS = 2, CF_KIND = 3, CF_DEPTH = 9, CF_DEPTH_STENCIL = 11, CF_SQUARE = 13, CF_N };
+static NSString *const copy_t2t_fn[CF_N] = {@"fs", @"fs3", @"fsm", @"fu", @"fu3", @"fum", @"fi", @"fi3", @"fim", @"fsd", @"fsdm", @"fsds", @"fsdsm", @"fsq"};
 static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigned ss, unsigned dl, unsigned ds, const NVNcopyRegion *sr, const NVNcopyRegion *dr, int linear, int flags) {
-    static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pso; static id<MTLFunction> vf, ff, fq, fd, fds; static id<MTLSamplerState> samp[2]; static id<MTL4ArgumentTable> at; static id<MTLDepthStencilState> dss, dss_s; static int failed;
+    static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pso; static id<MTLFunction> vf, ff[CF_N]; static id<MTLSamplerState> samp[2]; static id<MTL4ArgumentTable> at; static id<MTLDepthStencilState> dss, dss_s; static int failed;
     if (failed || sr->width <= 0 || sr->height <= 0 || dr->width <= 0 || dr->height <= 0) return 0;
     int depth = (s.pixelFormat == MTLPixelFormatDepth32Float || s.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 || s.pixelFormat == MTLPixelFormatDepth16Unorm) && d.pixelFormat == s.pixelFormat, stencil = depth && d.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
     int edge = !!(flags & COPY_T2T_EDGE);
     int bounded = edge || (flags & COPY_T2T_CLAMP);
     if (edge && (depth || dr->xoffset || dr->yoffset || dr->width < sr->width || dr->height < sr->height || (flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT)))) return 0;
-    if (!depth && (fmt_int_or_ds(s.pixelFormat) || fmt_int_or_ds(d.pixelFormat))) return 0;
-    if (mtl_fmt_block(d.pixelFormat) || !(d.usage & MTLTextureUsageRenderTarget) || s.sampleCount > 1 || d.sampleCount > 1) return 0;
+    if (!depth && !copy_t2t_fmts(s.pixelFormat, d.pixelFormat)) return 0;
+    if (mtl_fmt_block(d.pixelFormat) || !(d.usage & MTLTextureUsageRenderTarget) || d.sampleCount > 1) return 0;
+    int kind = depth ? 0 : pf_int_kind(s.pixelFormat), ms = s.sampleCount > 1, s3 = s.textureType == MTLTextureType3D, d3 = d.textureType == MTLTextureType3D;
+    if ((flags & (COPY_T2T_SQUARE | COPY_T2T_EDGE | COPY_T2T_CLAMP)) && (kind || ms || s3)) return 0;
     if (!pso) {
-        NSError *e = nil; id<MTLLibrary> lib = host_lib("copy", &e);
-        vf = [lib newFunctionWithName:@"vs"]; ff = [lib newFunctionWithName:@"fs"]; fq = [lib newFunctionWithName:@"fsq"]; fd = [lib newFunctionWithName:@"fsd"]; fds = [lib newFunctionWithName:@"fsds"];
+        NSError *e = nil; id<MTLLibrary> lib = host_lib("copy", &e); int have = 1;
+        vf = [lib newFunctionWithName:@"vs"]; for (int i = 0; i < CF_N; i++) have &= (ff[i] = [lib newFunctionWithName:copy_t2t_fn[i]]) != nil;
         MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new]; dd.depthCompareFunction = MTLCompareFunctionAlways; dd.depthWriteEnabled = YES; dss = [g_dev newDepthStencilStateWithDescriptor:dd];
         MTLStencilDescriptor *sd_ = [MTLStencilDescriptor new]; sd_.stencilCompareFunction = MTLCompareFunctionAlways; sd_.depthStencilPassOperation = MTLStencilOperationReplace;   // Replace writes the [[stencil]] output
         dd.frontFaceStencil = dd.backFaceStencil = sd_; dss_s = [g_dev newDepthStencilStateWithDescriptor:dd];
         MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 2; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
         for (int i = 0; i < 2; i++) { MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = i ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
             sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge; sd.supportArgumentBuffers = YES; samp[i] = [g_dev newSamplerStateWithDescriptor:sd]; }
-        if (!vf || !ff || !fq || !fd || !fds || !dss || !dss_s || !at || !samp[0] || !samp[1]) { failed = 1; MLOG("[RED] cannot create the pipelines for format-converting / scaling texture copies: %s", e.localizedDescription.UTF8String); return 0; }
+        if (!vf || !have || !dss || !dss_s || !at || !samp[0] || !samp[1]) { failed = 1; MLOG("[RED] cannot create the pipelines for format-converting / scaling texture copies: %s", e.localizedDescription.UTF8String); return 0; }
         pso = [NSMutableDictionary dictionary];
     }
     // A registered source can be a view already. Make the copy's views from
     // the resident root, composing level/slice offsets and preserving swizzle.
     id<MTLTexture> root = s; NSUInteger rl = sl, rs = ss;
     while (root.parentTexture) { rl += root.parentRelativeLevel; rs += root.parentRelativeSlice; root = root.parentTexture; }
+    MTLTextureType vt = s3 ? MTLTextureType3D : ms ? MTLTextureType2DMultisample : MTLTextureType2D;   // one layer; a 3D source whole, since Metal has no 2D view of its planes
     // Stencil: read through a stencil-only view of the source (one per layer below); without one it is cleared to 0
-    id<MTLTexture> stv0 = stencil && s.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? [root newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8 textureType:MTLTextureType2D levels:NSMakeRange(rl, 1) slices:NSMakeRange(rs + sr->zoffset, 1)] : nil;
+    id<MTLTexture> stv0 = stencil && s.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? [root newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8 textureType:vt levels:NSMakeRange(rl, 1) slices:NSMakeRange(rs + sr->zoffset, 1)] : nil;
     int scopy = stv0 != nil;
-    int square = (flags & COPY_T2T_SQUARE) && !depth;
-    NSNumber *pk = @((d.pixelFormat * 2 + scopy) * 2 + square);
+    int fn = depth ? (scopy ? CF_DEPTH_STENCIL : CF_DEPTH) + ms : (flags & COPY_T2T_SQUARE) ? CF_SQUARE : kind * CF_KIND + (s3 ? CF_VOLUME : ms ? CF_MS : 0);
+    NSNumber *pk = @(d.pixelFormat * CF_N + fn);
     id<MTLRenderPipelineState> ps = pso[pk];
     if (!ps) {
-        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = vf; pd.fragmentFunction = depth ? (scopy ? fds : fd) : square ? fq : ff;
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = vf; pd.fragmentFunction = ff[fn];
         if (depth) { pd.depthAttachmentPixelFormat = d.pixelFormat; if (stencil) pd.stencilAttachmentPixelFormat = d.pixelFormat; } else pd.colorAttachments[0].pixelFormat = d.pixelFormat;
         NSError *e = nil; ps = dev_rps(pd, &e);
         if (!ps) { RED_ONCE(83, "format-converting / scaling texture copy: cannot create the pipeline for destination format %lu: %s", (unsigned long)d.pixelFormat, e.localizedDescription.UTF8String); return 0; }
         pso[pk] = ps;
     }
     unsigned sw = MAX(s.width >> sl, 1ul), sh = MAX(s.height >> sl, 1ul), dw = MAX(d.width >> dl, 1ul), dh = MAX(d.height >> dl, 1ul);
-    if ((unsigned)(dr->xoffset + dr->width) > dw || (unsigned)(dr->yoffset + dr->height) > dh) return 0;
-    int nz = sr->depth ? sr->depth : 1;
+    NVNcopyRegion in;   // the pixels drawn
+    int inside = region_inside(dr, dw, dh, &in);
+    if (!(flags & COPY_T2T_CLIP) && (!inside || in.width != dr->width || in.height != dr->height)) return 0;
+    if (!inside) return 1;
+    int nz = sr->depth ? sr->depth : 1, planes = d3 ? (int)MAX(d.depth >> dl, 1ul) : 0;
     rp_end(); enc_close_blit();
     for (int z = 0; z < nz; z++) {
-        id<MTLTexture> sv = [root newTextureViewWithPixelFormat:s.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(rl, 1) slices:NSMakeRange(rs + sr->zoffset + z, 1) swizzle:s.swizzle];
-        id<MTLBuffer> pb; size_t po = arena_alloc(48, &pb);   // parameters in the frame arena (resident already): a fresh 32-byte buffer per copy was a residency add, a commit and a release (Link's Awakening, about 11 a frame)
+        if (d3 && (dr->zoffset + z < 0 || dr->zoffset + z >= planes)) continue;
+        id<MTLTexture> sv = [root newTextureViewWithPixelFormat:s.pixelFormat textureType:vt levels:NSMakeRange(rl, 1) slices:NSMakeRange(s3 ? 0 : rs + sr->zoffset + z, 1) swizzle:s.swizzle];
+        id<MTLBuffer> pb; size_t po = arena_alloc(80, &pb);   // parameters in the frame arena (resident already): a fresh 32-byte buffer per copy was a residency add, a commit and a release (Link's Awakening, about 11 a frame)
         if (!sv || !pb) { RED_ONCE(84, "format-converting / scaling texture copy: cannot create the source view / argument block"); return z > 0; }
         float *p = (float *)((uint8_t *)pb.contents + po); p[0] = sr->xoffset; p[1] = sr->yoffset; p[2] = edge ? 1 : (float)sr->width / dr->width; p[3] = edge ? 1 : (float)sr->height / dr->height;
         if (flags & NVN_COPY_FLAGS_MIRROR_X_BIT) { p[0] += sr->width; p[2] = -p[2]; }   // mirrored: walk the source region from its far edge
@@ -39816,19 +39847,22 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
         p[4] = dr->xoffset; p[5] = dr->yoffset; p[6] = sw; p[7] = sh;
         p[8] = bounded ? sr->xoffset + 0.5f : -FLT_MAX; p[9] = bounded ? sr->yoffset + 0.5f : -FLT_MAX;
         p[10] = bounded ? sr->xoffset + sr->width - 0.5f : FLT_MAX; p[11] = bounded ? sr->yoffset + sr->height - 0.5f : FLT_MAX;
+        uint32_t *q = (uint32_t *)(p + 12); if (kind) int_chan_max(d.pixelFormat, q);   // copy.metal's C: top, then plane
+        q[4] = s3 ? (uint32_t)(sr->zoffset + z) : 0;
         MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
         MTLRenderPassAttachmentDescriptor *a = depth ? (MTLRenderPassAttachmentDescriptor *)rp.depthAttachment : (MTLRenderPassAttachmentDescriptor *)rp.colorAttachments[0];
-        int whole = edge || (!dr->xoffset && !dr->yoffset && (unsigned)dr->width == dw && (unsigned)dr->height == dh);   // the copy draws every pixel of the level (no blending, no discard): its old content is not loaded (Link's Awakening copies its scene this way every frame)
+        int whole = edge || ((unsigned)in.width == dw && (unsigned)in.height == dh);   // the copy draws every pixel of the level (no blending, no discard): its old content is not loaded (Link's Awakening copies its scene this way every frame)
         if (edge) { rp.renderTargetWidth = (NSUInteger)dr->width; rp.renderTargetHeight = (NSUInteger)dr->height; }   // or of its render area, which COPY_T2T_EDGE's region is (at the origin)
-        a.texture = d; a.level = dl; a.slice = ds + dr->zoffset + z; a.loadAction = whole ? MTLLoadActionDontCare : MTLLoadActionLoad; a.storeAction = MTLStoreActionStore;
-        id<MTLTexture> stv = scopy ? (z ? [root newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8 textureType:MTLTextureType2D levels:NSMakeRange(rl, 1) slices:NSMakeRange(rs + sr->zoffset + z, 1)] : stv0) : nil;
+        a.texture = d; a.level = dl; a.loadAction = whole ? MTLLoadActionDontCare : MTLLoadActionLoad; a.storeAction = MTLStoreActionStore;
+        if (d3) a.depthPlane = dr->zoffset + z; else a.slice = ds + dr->zoffset + z;
+        id<MTLTexture> stv = scopy ? (z ? [root newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8 textureType:vt levels:NSMakeRange(rl, 1) slices:NSMakeRange(rs + sr->zoffset + z, 1)] : stv0) : nil;
         if (stencil) { MTLRenderPassStencilAttachmentDescriptor *st = rp.stencilAttachment; st.texture = d; st.level = dl; st.slice = a.slice; st.loadAction = scopy ? (whole ? MTLLoadActionDontCare : MTLLoadActionLoad) : MTLLoadActionClear; st.clearStencil = 0; st.storeAction = MTLStoreActionStore; }
         id<MTL4RenderCommandEncoder> en = enc_r_begin(rp);
         if (depth) [en setDepthStencilState:scopy ? dss_s : dss];
         [en setArgumentTable:at atStages:MTLRenderStageFragment];
         [at setTexture:sv.gpuResourceID atIndex:0]; if (stv) [at setTexture:stv.gpuResourceID atIndex:1]; [at setSamplerState:samp[!!linear && !depth].gpuResourceID atIndex:0]; at_addr(at, pb.gpuAddress + po, 0, "texture copy draw table slot", 0);
-        [en setViewport:(MTLViewport){dr->xoffset, dr->yoffset, dr->width, dr->height, 0, 1}];
-        [en setScissorRect:(MTLScissorRect){(NSUInteger)dr->xoffset, (NSUInteger)dr->yoffset, (NSUInteger)dr->width, (NSUInteger)dr->height}];
+        [en setViewport:(MTLViewport){in.xoffset, in.yoffset, in.width, in.height, 0, 1}];
+        [en setScissorRect:(MTLScissorRect){(NSUInteger)in.xoffset, (NSUInteger)in.yoffset, (NSUInteger)in.width, (NSUInteger)in.height}];
         [en setRenderPipelineState:ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; enc_r_end(en);
         defer_obj_unref(sv); if (stv) defer_obj_unref(stv);   // released after this submission has run
     }
@@ -40941,15 +40975,15 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
     if (!fam_is_valid(s)) {
         if (fam_full_d) { fam_clear_whole(d); return d; }
         fam_prepare_write(d, 0);
-        size_t dbpp = mtl_pf_bytes(d.pixelFormat);
-        if (dbpp && c->dst->d.target != 2 && c->dr.width > 0 && c->dr.height > 0) {
-            size_t row = (size_t)c->dr.width * dbpp; id<MTLBuffer> zb = zero_buf(row);
+        size_t dbpp = mtl_pf_bytes(d.pixelFormat); NVNcopyRegion in;
+        if (dbpp && c->dst->d.target != 2 && region_inside(&c->dr, MAX(d.width >> dl, 1ul), MAX(d.height >> dl, 1ul), &in)) {
+            size_t row = (size_t)in.width * dbpp; id<MTLBuffer> zb = zero_buf(row);
             if (zb) {
-                NSUInteger step = MAX((NSUInteger)1, MIN((NSUInteger)c->dr.height, (NSUInteger)(zb.length / row)));
+                NSUInteger step = MAX((NSUInteger)1, MIN((NSUInteger)in.height, (NSUInteger)(zb.length / row)));
                 int nz0 = c->dr.depth ? c->dr.depth : 1;
-                for (int z = 0; z < nz0; z++) for (NSUInteger y = 0; y < (NSUInteger)c->dr.height; y += step) {
-                    NSUInteger n = MIN(step, (NSUInteger)c->dr.height - y);
-                    enc_b_copy_buffer_texture(blit(), zb, 0, row, row * n, MTLSizeMake((NSUInteger)c->dr.width, n, 1), d, dz0 + c->dr.zoffset + z, dl, MTLOriginMake((NSUInteger)c->dr.xoffset, (NSUInteger)c->dr.yoffset + y, 0));
+                for (int z = 0; z < nz0; z++) for (NSUInteger y = 0; y < (NSUInteger)in.height; y += step) {
+                    NSUInteger n = MIN(step, (NSUInteger)in.height - y);
+                    enc_b_copy_buffer_texture(blit(), zb, 0, row, row * n, MTLSizeMake((NSUInteger)in.width, n, 1), d, dz0 + c->dr.zoffset + z, dl, MTLOriginMake((NSUInteger)in.xoffset, (NSUInteger)in.yoffset + y, 0));
                 }
             }
         }
@@ -41025,18 +41059,22 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
     PD("t src=%llu lv%u sl%u xyz=%d,%d,%d dst=%llu lv%u sl%u xyz=%d,%d,%d size=%d,%d,%d", c->src->serial, sl, sz0, c->sr.xoffset, c->sr.yoffset, c->sr.zoffset,
        c->dst->serial, dl, dz0, c->dr.xoffset, c->dr.yoffset, c->dr.zoffset, c->sr.width, c->sr.height, c->sr.depth);
     int s3 = c->src->d.target == 2, d3 = c->dst->d.target == 2, nz = c->sr.depth ? c->sr.depth : 1;
+    // A format change, scaling, mirroring or a resolve is drawn (copy_t2t_draw), except that a 1:1 copy between two formats of one texel size keeps the bits (through a view, below) when
+    // they are integers or a texture is 3D
+    int scaled = c->sr.width != c->dr.width || c->sr.height != c->dr.height, mirrored = !!(c->flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT));
+    int resolve = s.sampleCount != d.sampleCount, bits = ((pf_int_kind(s.pixelFormat) && pf_int_kind(d.pixelFormat)) || s3 || d3)
+        && mtl_pf_bytes(s.pixelFormat) && mtl_pf_bytes(s.pixelFormat) == mtl_pf_bytes(d.pixelFormat);
+    int draw = scaled || mirrored || resolve || (s.pixelFormat != d.pixelFormat && !bits);
     // The draw path renders into the destination: one made without render-target use (packaged) gets it first, as a whole-level clear does (Paper Mario: The Thousand-Year Door copies a
     // 128x128 RGBA8 render target into an RG8 texture, mirrored in Y)
-    if ((c->sr.width != c->dr.width || c->sr.height != c->dr.height || s.pixelFormat != d.pixelFormat || (c->flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT))) && !s3 && !d3
-        && !(d_base.usage & MTLTextureUsageRenderTarget) && !mtl_fmt_block(d_base.pixelFormat) && d_base.sampleCount == 1 && !fmt_int_or_ds(s.pixelFormat) && !fmt_int_or_ds(d.pixelFormat)) {
+    if (draw && !(d_base.usage & MTLTextureUsageRenderTarget) && !mtl_fmt_block(d_base.pixelFormat) && d_base.sampleCount == 1 && copy_t2t_fmts(s.pixelFormat, d.pixelFormat)) {
         d_base = tex_upgrade(c->dst, d_base, MTLTextureUsageRenderTarget, d_base.pixelFormat);
         d = copy_t2t_view_fmt(c->dst, &d_base, &c->dv, c->has_dv);
         if (same_tex) { s_base = d_base; s = copy_t2t_view_fmt(c->src, &s_base, &c->sv, c->has_sv); }
     }
-    if ((c->sr.width != c->dr.width || c->sr.height != c->dr.height || s.pixelFormat != d.pixelFormat || (c->flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT))) && !s3 && !d3
-        && (c->sr.depth ? c->sr.depth : 1) == (c->dr.depth ? c->dr.depth : 1)
+    if (draw && (c->sr.depth ? c->sr.depth : 1) == (c->dr.depth ? c->dr.depth : 1)
         && !(c->flags & ~(NVN_COPY_FLAGS_ENGINE_2D_BIT | NVN_COPY_FLAGS_LINEAR_FILTER_BIT | NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT))
-        && copy_t2t_draw(s, d, sl, sz0, dl, dz0, &c->sr, &c->dr, !!(c->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT), c->flags))   // format change / scaling / mirroring: draw it (see copy_t2t_draw)
+        && copy_t2t_draw(s, d, sl, sz0, dl, dz0, &c->sr, &c->dr, !!(c->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT), c->flags | COPY_T2T_CLIP))
         return d_base;
     // The depth plane of a depth-stencil texture into a depth-only one, or back (EA SPORTS FC 27's Frostbite copies its 1920x1080 Depth32Float_Stencil8 target into a Depth32Float
     // texture): a blit copies only between equal formats, so the 32-bit float depth goes through a buffer, taken from and written to the combined texture's depth plane
@@ -41071,9 +41109,9 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
         if (sv) { s = sv; defer_obj_unref(sv); }
     }
     if (c->sr.width != c->dr.width || c->sr.height != c->dr.height || (c->sr.depth ? c->sr.depth : 1) != (c->dr.depth ? c->dr.depth : 1) || (c->flags & ~NVN_COPY_FLAGS_ENGINE_2D_BIT & ~NVN_COPY_FLAGS_LINEAR_FILTER_BIT)
-        || s.pixelFormat != d.pixelFormat) {
-        RED_ONCE(33, "texture→texture copy case not implemented: %dx%dx%d→%dx%dx%d flags %#x format %lu→%lu 3D %d→%d", c->sr.width, c->sr.height, c->sr.depth, c->dr.width, c->dr.height, c->dr.depth,
-                 c->flags, (unsigned long)s.pixelFormat, (unsigned long)d.pixelFormat, s3, d3);
+        || s.pixelFormat != d.pixelFormat || resolve) {
+        RED_ONCE(33, "texture→texture copy case not implemented: %dx%dx%d→%dx%dx%d flags %#x format %lu→%lu 3D %d→%d samples %lu→%lu", c->sr.width, c->sr.height, c->sr.depth, c->dr.width, c->dr.height,
+                 c->dr.depth, c->flags, (unsigned long)s.pixelFormat, (unsigned long)d.pixelFormat, s3, d3, (unsigned long)s.sampleCount, (unsigned long)d.sampleCount);
         return nil;
     }
     id<MTL4ComputeCommandEncoder> b = blit();
@@ -41092,15 +41130,17 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
 // The destination's written region reaches its storage too when the CPU can read it (gsb_store), after the copy in command order: a 3D destination's planes from the region's z, any
 // other's layers from the view's first
 static void copy_t2t(const p_copy_t2t *c) {
+    unsigned level = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
+    NVNcopyRegion in;   // the part of the region inside the level, all a copy writes: nothing to do without one
+    if (c->dst) { uint32_t w, h; tex_lsize(c->dst, level, &w, &h, NULL); if (!region_inside(&c->dr, w, h, &in)) return; }
     id<MTLTexture> d = copy_t2t_enc(c);
     if (!d) return;
-    unsigned level = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
     unsigned first = (c->dst->d.target != NVN_TEXTURE_TARGET_3D && c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0) + (unsigned)c->dr.zoffset;
     fam_mark_valid(d);
-    bcp_after(c->dst, level, first, &c->dr);
+    bcp_after(c->dst, level, first, &in);
     if (!level) ua_note_write(c->dst, d, 0, 0);
     fb_snap_invalidate(c->dst->serial);
-    gsb_store(c->dst, d, level, first, (unsigned)(c->dr.depth ? c->dr.depth : 1), &c->dr);
+    gsb_store(c->dst, d, level, first, (unsigned)(c->dr.depth ? c->dr.depth : 1), &in);
 }
 
 // NVN2's DLSS on MetalFX's temporal scaler, one scaler per network and set of formats and texture sizes (hle_nvn.c "NVN2's DLSS"). The flags are NGX's feature flags (the game passes 0x2000000a: motion
