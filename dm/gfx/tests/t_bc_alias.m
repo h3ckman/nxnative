@@ -264,6 +264,33 @@ static void check_tail_levels(void) {
     }
 }
 
+// A 100x100 BC3 texture and its 25x25 alias: level 1 is 50 pixels, 13 blocks (the last a part of one), and the alias's level 1 is 12 texels. A copy into column 12 lies outside the
+// alias's level and inside the compressed texture's, whose blocks take it while the alias has no texture of its own
+static void check_odd_level(void) {
+    enum { N = 13 };
+    static uint8_t storage[1 << 16];
+    tex_t bc = tex2d(NVN_FORMAT_RGBA_DXT5, 100, storage), alias = tex2d(NVN_FORMAT_RGBA32UI, 25, storage), src = tex2d(NVN_FORMAT_RGBA32UI, N, NULL);
+    bc.d.levels = alias.d.levels = 2; nvn_tex_layout(&bc.d, &bc.L); nvn_tex_layout(&alias.d, &alias.L);
+    mtl_tex_init(&bc); mtl_tex_init(&alias); mtl_tex_init(&src);
+    mtl_reg_tex(20, &bc, NULL); mtl_reg_tex(21, &alias, NULL);
+    { tex_t pair; CHECK(bcp_find(&alias, &pair) && pair.serial == bc.serial, "the 25x25 alias matches its 100x100 BC3 texture"); }
+    id<MTLTexture> mbc = tex_mtl(&bc), msrc = tex_mtl(&src);
+    while (mbc.parentTexture) mbc = mbc.parentTexture;
+    mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the new textures' fills land first");
+    id<MTLBuffer> texels = buffer(N * BLOCK), got = buffer(N * N * BLOCK);
+    for (int i = 0; i < N * BLOCK; i++) ((uint8_t *)texels.contents)[i] = (uint8_t)(11 + i * 3);
+    run(^(id<MTLBlitCommandEncoder> b) { [b copyFromBuffer:texels sourceOffset:0 sourceBytesPerRow:BLOCK sourceBytesPerImage:N * BLOCK sourceSize:MTLSizeMake(1, N, 1)
+                                                 toTexture:msrc destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)]; });
+    p_copy_t2t c = {.src = &src, .dst = &alias, .sr = {0, 0, 0, 1, N, 1}, .dr = {N - 1, 0, 0, 1, N, 1}, .has_dv = 1, .dv = {.set_levels = 1, .base_level = 1, .nlevels = 1}};
+    mtl_sub_begin(); copy_t2t(&c);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the copy into the last column completes");
+    run(^(id<MTLBlitCommandEncoder> b) { [b copyFromTexture:mbc sourceSlice:0 sourceLevel:1 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(50, 50, 1)
+                                                   toBuffer:got destinationOffset:0 destinationBytesPerRow:N * BLOCK destinationBytesPerImage:N * N * BLOCK]; });
+    int ok = 1; for (int y = 0; y < N; y++) ok &= !memcmp((uint8_t *)got.contents + (y * N + N - 1) * BLOCK, (uint8_t *)texels.contents + y * BLOCK, BLOCK);
+    CHECK(ok, "a copy past the alias's level lands in the compressed level's last column of blocks");
+    CHECK(!bcp_have(&alias), "and the alias gets no Metal texture of its own");
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     static uint8_t storage[W * W], other[BLOCKS * BLOCKS * BLOCK];   // the compressed texture's guest storage (BC3: one byte per texel), and storage nothing else shares
@@ -410,6 +437,7 @@ int main(void) { @autoreleasepool {
     check_cube(pr);
     check_array(pr);
     check_tail_levels();
+    check_odd_level();
 
     printf("t_bc_alias: %d checks, %d failed\n", checks, failed);
     return failed != 0;
