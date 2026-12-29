@@ -805,6 +805,12 @@ check_t_pso_depth_stencil: t_pso_depth_stencil
 	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_depth_stencil
 	DM_NVN_ENC_THREAD=1 DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_depth_stencil
 	DM_NVN_ENC_THREAD=1 DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_depth_stencil
+t_dss_key: $(OBJ_DIR)/t/t_dss_key.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_dss_key
+check_t_dss_key: t_dss_key
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_dss_key
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_dss_key
 $(OBJ_DIR)/t/t_pull.m.o: ../tools/dmsh_pull.metal
 t_pull: $(OBJ_DIR)/t/t_pull.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
