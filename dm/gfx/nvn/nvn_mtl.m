@@ -7541,6 +7541,9 @@ static alias_key tex_alias_key(const tex_t *t) {
     // IMAGE permits shader writes; it does not change storage. Xenoblade Chronicles 3's depth and stencil-sampling objects differ only by this flag. Separate Metal textures
     // made the stencil read zero and rejected every deferred-lighting pass. Actual image writes add Metal usage before opening their encoder (image_prepare).
     k.d.flags &= ~NVN_TEXTURE_FLAGS_IMAGE;
+    // 0 and 1 samples are both single-sampled, with one layout: TextureBuilderSetDefaults leaves 0, and a game may set 1 for one object over the storage and nothing for another.
+    // Folded here and not in the texture, whose count TextureGetSamples returns as the game set it.
+    if (k.d.samples <= 1) k.d.samples = 0;
     // Cube faces and 2D array layers have the same guest layout and the same Metal backing. Keep the sampling type on the registered view.
     // WRC Generations writes the lower mips of its HDR environment through a 2D array and samples them through a cube to generate diffuse lighting.
     if (k.d.target == NVN_TEXTURE_TARGET_CUBEMAP) k.d.depth = 6;
