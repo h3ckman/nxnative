@@ -1,6 +1,6 @@
 # S2Arm compared with this fork
 
-A study of what [S2Arm](https://github.com/jhaizhou-ops/S2Arm), another engine that started from nxnative's graphics code, has built since, and what this fork could adopt. The other forks are in [forks.md](forks.md), and the smaller findings of both studies in [forks-leads.md](forks-leads.md).
+A study of what [S2Arm](https://github.com/jhaizhou-ops/S2Arm), another engine that started from nxnative's graphics code, has built since, and what this fork could adopt. Every change that was looked at is listed in [s2arm-notes.md](s2arm-notes.md). The other forks are in [forks.md](forks.md).
 
 **Compared on 2026-12-28.** Everything below describes these commits, not later ones:
 
