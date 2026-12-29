@@ -89,6 +89,84 @@ class HalfRed(Translated):
         self.assertEqual(self.on_gpu(0x3e004200, 0x68006800, 1), 0x68016802)
 
 
+def guest_atomics(msl, name):
+    """How many of the shader's own 32-bit atomics of a kind main0 does: those in its body, and its calls of a function that has one (an address traced to no buffer goes through one). The OR
+    that marks a memory pool as used (cp_s1) is the translator's"""
+    n = 0
+    for f in re.finditer(r'^[\w ]+ (\w+)\([^\n]*\)\n\{\n(.*?)^\}', msl, re.S | re.M):
+        has = sum(f'atomic_fetch_{name}_explicit' in ln and 'cp_s1' not in ln for ln in f[2].splitlines())
+        n += has * (1 if f[1] == 'main0' else len(re.findall(rf'= {f[1]}\(', msl)))
+    return n
+
+
+class WideAtomics(Alu):
+    """RED / ATOMG / ATOMS on a 64-bit integer (.U64, type 2; .S64, type 5): the value is the register pair Rb, Rb + 1, the old one goes to Rd, Rd + 1. EmitAtomicOp had 32-bit cases only: the
+    operation was dropped with a log line and its result was 0. ADD, AND, OR and XOR are two 32-bit atomics, ADD's carry added to the high word; MIN, MAX and EXCH have no such split and keep the line"""
+    LDG64_R4 = (0x000fe2200c1e1b00, 0x0000083f08047981)   # LDG.E.64 R4, [R8.64 + 8]: the value, from the pair after the sum
+    ADD, MIN, MAX, AND, OR, XOR, EXCH = 0, 1, 2, 5, 6, 7, 8
+    U64, S64 = 2, 5
+
+    @staticmethod
+    def stg64(rb): return (0x000fe2200c101b00, 0x0000100008ff7986 | rb << 32)     # STG.E.64 [R8.64 + 16], Rb
+
+    @staticmethod
+    def red(op, size, rb=4): return (0x000fe20000000100 | size << 9 | op << 23, 0x0000000008ff798e | rb << 32)     # RED.E.<op>.<size> [R8.64], Rb
+
+    @staticmethod
+    def atomg(op, size): return (0x000fe200001ee100 | size << 9 | op << 23, 0x00000004080673a8)     # ATOMG.E.<op>.STRONG.GPU.<size> PT, R6, [R8.64], R4
+
+    @staticmethod
+    def atoms(op, size): return (0x000fe20000000000 | size << 9 | op << 23, 0x000000141306738c)     # ATOMS.<op>.<size> R6, [R19], R20
+
+    def words(self, atomic, start, value, threads=1, keep=4):
+        """The translator's own kernel on this Mac's GPU: threads each run atomic with R4:R5 = value on the pair at word 0, which starts at start; that pair after, and the pair in register keep"""
+        import metal_kernel
+        code = b''.join(inst(*i) for i in (ULDC_SB0, MOV_R8_UR4, MOV_R9_UR5, self.LDG64_R4)) + b''.join(inst(*waiting(i)) for i in (atomic, self.stg64(keep))) + inst(*EXIT)
+        msl = self.translate(code, nvn2_cs=[0, 1, 0, 0x20, 0])
+        self.assertNotIn('if (false)', msl)
+        w = metal_kernel.run(msl, 'main0', [start & 0xffffffff, start >> 32, value & 0xffffffff, value >> 32, 0, 0], threads, argument_buffer=True)
+        return w[0] | w[1] << 32, w[4] | w[5] << 32
+
+    def test_each_form_is_two_atomics(self):
+        for size in (self.U64, self.S64):
+            for op, name in ((self.ADD, 'add'), (self.AND, 'and'), (self.OR, 'or'), (self.XOR, 'xor')):
+                for form in (self.red, self.atomg, self.atoms):
+                    with self.subTest(form=form.__name__, op=name, size=size):
+                        msl = self.kept(form(op, size), srcs=(4, 5, 8, 19, 20, 21))
+                        self.assertNotIn('Invalid reduction type', ' '.join(self.res.get('notes', [])))
+                        self.assertEqual(guest_atomics(msl, name), 2)
+
+    def test_no_split_for_min_max_exch(self):
+        for op in (self.MIN, self.MAX, self.EXCH):
+            with self.subTest(op=op):
+                self.kept(self.atomg(op, self.U64), srcs=(4, 5, 8))
+                self.assertIn('Invalid reduction type: U64', ' '.join(self.res.get('notes', [])))
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_add_carries_on_gpu(self):
+        for size, start, value, want in ((self.U64, 0xffffffff, 1, 1 << 32), (self.U64, 0x1fffffff0, 0x200000020, 0x400000010), (self.S64, 1 << 32, (1 << 64) - 1, 0xffffffff),
+                                         (self.U64, (1 << 64) - 1, 1, 0)):
+            with self.subTest(size=size, start=hex(start), value=hex(value)):
+                self.assertEqual(hex(self.words(self.red(self.ADD, size), start, value)[0]), hex(want))
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_add_from_many_threads_on_gpu(self):   # each carry belongs to the one add whose low word wrapped, so the sum is exact whatever the order
+        self.assertEqual(hex(self.words(self.red(self.ADD, self.U64), 5, 0x180000001, 1024)[0]), hex(5 + 1024 * 0x180000001))
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_logic_on_gpu(self):
+        a, b = 0xf0f0123400ff5678, 0x3c3cffff0f0f00ff
+        for op, want in ((self.AND, a & b), (self.OR, a | b), (self.XOR, a ^ b)):
+            with self.subTest(op=op):
+                self.assertEqual(hex(self.words(self.red(op, self.U64), a, b)[0]), hex(want))
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_old_value_and_zero_register_on_gpu(self):
+        start, value = 0x7ffffffff, 0x100000001
+        self.assertEqual(self.words(self.atomg(self.ADD, self.U64), start, value, keep=6), (start + value, start))
+        self.assertEqual(self.words(self.red(self.ADD, self.U64, rb=255), start, value)[0], start)
+
+
 class DeadChannel(Translated):
     """An image read whose .x is dead and whose .y is used: the optimizer's RemoveNode followed the read as if it were removed, so the chain computing its coordinate lost its last use and went, and the
     shader read an uninitialized variable (Ocarina of Time's wind solver 04942f42cae10d0f, the encodings below are from it: its velocity field oscillated and the grass flickered at 10 Hz)"""
