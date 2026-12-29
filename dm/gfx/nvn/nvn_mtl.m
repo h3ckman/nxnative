@@ -19969,7 +19969,7 @@ static MTLBlendOperation bop(int e) { switch (e) { case 2: return MTLBlendOperat
 // Pipeline: cached by (program, target formats, blend / write mask, vertex layout, sample count)
 static const uint8_t *g_pso_lmap; static id<MTLFunction> g_pso_fsfn; static pso_fz_desc g_pso_fz;
 static os_unfair_lock g_bf_fn_lock = OS_UNFAIR_LOCK_INIT;   // bf_fn: a shader's bflib and bffn (the submit thread and the warm-up both ask)
-static nvn_hmap g_pso = {.klen = sizeof(pso_key)}, g_dss;
+static nvn_hmap g_pso = {.klen = sizeof(pso_key)};
 static nvn_hmap g_pso_evict = {.klen = sizeof(pso_key)}, g_pso_warm = {.klen = sizeof(pso_key)};
 // Two-generation (hot / warm) cache helpers for archive-backed Metal 4 pipelines.
 // Steady-state draws hit `hot` (the existing map, which also holds pinned non-archiveable entries) with zero per-draw
@@ -26440,22 +26440,38 @@ static void warm_start(void) {
         if (!atomic_load(&g_warm_stop)) warm_finish();   // the process is ending: what is left is built at the next start
     } });
 }
+// Depth-stencil states, one per setting Metal can tell apart: the key holds what the descriptor gets and the descriptor is made from the key alone. Entries are never removed, and a
+// game may leave anything in the bits ds_st does not name, in a test that is off and in one without its attachment, so none of that goes into the key.
+//   - Depth test off, or no depth attachment: ALWAYS without writes, the descriptor's defaults (MTLDepthStencilDescriptor: "effectively skips the depth test"). A game's own ALWAYS
+//     without writes is the same state.
+//   - Stencil test off, or no stencil attachment: st is 0, the stencil fields and masks stay 0, and the descriptor's stencils stay nil, "the stencil test is disabled".
+//   - Masks: NVN's are 32 bits wide, a stencil plane is 8. Metal uses the least significant bits of readMask and writeMask, both ANDed with 8-bit values (it clamps the reference).
+typedef struct { ds_st ds; uint8_t read[2], write[2]; uint32_t zero; } dss_key;   // [0] front, [1] back
+_Static_assert(sizeof(dss_key) == 16, "nvn_hm_get compares a 16-byte key as two words");
+static nvn_hmap g_dss = {.klen = sizeof(dss_key)};
+static void dss_key_fill(dss_key *k, int has_depth, int has_stencil) {
+    memset(k, 0, sizeof *k);   // field by field after this, so that no unused bit of S.ds comes along
+    if (has_depth && S.ds.dt) { k->ds.df = S.ds.df; k->ds.dw = S.ds.dw; } else k->ds.df = NVN_DEPTH_FUNC_ALWAYS;
+    if (!has_stencil || !S.ds.st) return;
+    k->ds.st = 1;
+    k->ds.sf_f = S.ds.sf_f; k->ds.fail_f = S.ds.fail_f; k->ds.zfail_f = S.ds.zfail_f; k->ds.zpass_f = S.ds.zpass_f;
+    k->ds.sf_b = S.ds.sf_b; k->ds.fail_b = S.ds.fail_b; k->ds.zfail_b = S.ds.zfail_b; k->ds.zpass_b = S.ds.zpass_b;
+    for (int f = 0; f < 2; f++) { k->read[f] = (uint8_t)S.st_vmask[f]; k->write[f] = (uint8_t)S.st_wmask[f]; }
+}
 static id<MTLDepthStencilState> dss_get(int has_depth, int has_stencil) {
-    struct { ds_st ds; uint32_t vm[2], wm[2]; int hd, hs; } k;
-    memset(&k, 0, sizeof k); k.ds = S.ds; memcpy(k.vm, S.st_vmask, 8); memcpy(k.wm, S.st_wmask, 8); k.hd = has_depth; k.hs = has_stencil;
-    if (!g_dss.klen) g_dss.klen = sizeof k;
+    dss_key k; dss_key_fill(&k, has_depth, has_stencil);
     id<MTLDepthStencilState> s = hm_get_id(&g_dss, &k);
     if (s) return s;
     MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
-    if (has_depth && S.ds.dt) { d.depthCompareFunction = (MTLCompareFunction)(S.ds.df - 1); d.depthWriteEnabled = S.ds.dw; }
-    if (has_stencil && S.ds.st) {
+    d.depthCompareFunction = (MTLCompareFunction)(k.ds.df - 1); d.depthWriteEnabled = k.ds.dw;
+    if (k.ds.st) {
         MTLStencilDescriptor *f = [MTLStencilDescriptor new], *b = [MTLStencilDescriptor new];
-        f.stencilCompareFunction = (MTLCompareFunction)(S.ds.sf_f - 1); f.stencilFailureOperation = (MTLStencilOperation)(S.ds.fail_f - 1);
-        f.depthFailureOperation = (MTLStencilOperation)(S.ds.zfail_f - 1); f.depthStencilPassOperation = (MTLStencilOperation)(S.ds.zpass_f - 1);
-        f.readMask = S.st_vmask[0]; f.writeMask = S.st_wmask[0];
-        b.stencilCompareFunction = (MTLCompareFunction)(S.ds.sf_b - 1); b.stencilFailureOperation = (MTLStencilOperation)(S.ds.fail_b - 1);
-        b.depthFailureOperation = (MTLStencilOperation)(S.ds.zfail_b - 1); b.depthStencilPassOperation = (MTLStencilOperation)(S.ds.zpass_b - 1);
-        b.readMask = S.st_vmask[1]; b.writeMask = S.st_wmask[1];
+        f.stencilCompareFunction = (MTLCompareFunction)(k.ds.sf_f - 1); f.stencilFailureOperation = (MTLStencilOperation)(k.ds.fail_f - 1);
+        f.depthFailureOperation = (MTLStencilOperation)(k.ds.zfail_f - 1); f.depthStencilPassOperation = (MTLStencilOperation)(k.ds.zpass_f - 1);
+        f.readMask = k.read[0]; f.writeMask = k.write[0];
+        b.stencilCompareFunction = (MTLCompareFunction)(k.ds.sf_b - 1); b.stencilFailureOperation = (MTLStencilOperation)(k.ds.fail_b - 1);
+        b.depthFailureOperation = (MTLStencilOperation)(k.ds.zfail_b - 1); b.depthStencilPassOperation = (MTLStencilOperation)(k.ds.zpass_b - 1);
+        b.readMask = k.read[1]; b.writeMask = k.write[1];
         d.frontFaceStencil = f; d.backFaceStencil = b;
     }
     s = [g_dev newDepthStencilStateWithDescriptor:d];
