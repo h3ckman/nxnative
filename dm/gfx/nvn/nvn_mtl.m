@@ -25527,12 +25527,13 @@ static void warm_start(void) {
         if (!atomic_load(&g_warm_stop)) warm_finish();   // the process is ending: what is left is built at the next start
     } });
 }
-// Depth-stencil states, one per setting Metal can tell apart: the key holds what the descriptor gets and the descriptor is made from the key alone. Entries are never removed, and a
+// Depth-stencil states, one per distinct descriptor: the key holds what the descriptor gets and the descriptor is made from the key alone. Entries are never removed, and a
 // game may leave anything in the bits ds_st does not name, in a test that is off and in one without its attachment, so none of that goes into the key.
 //   - Depth test off, or no depth attachment: ALWAYS without writes, the descriptor's defaults (MTLDepthStencilDescriptor: "effectively skips the depth test"). A game's own ALWAYS
 //     without writes is the same state.
 //   - Stencil test off, or no stencil attachment: st is 0, the stencil fields and masks stay 0, and the descriptor's stencils stay nil, "the stencil test is disabled".
-//   - Masks: NVN's are 32 bits wide, a stencil plane is 8. Metal uses the least significant bits of readMask and writeMask, both ANDed with 8-bit values (it clamps the reference).
+//   - Masks: NVN's are 32 bits wide, a stencil plane is 8. Metal's documentation of readMask and writeMask: "the least significant bits ... are used".
+//     A reference above 255 does not bring the higher bits back: it compares as 255 (measured, tests/t_dss_key.m; not documented).
 typedef struct { ds_st ds; uint8_t read[2], write[2]; uint32_t zero; } dss_key;   // [0] front, [1] back
 _Static_assert(sizeof(dss_key) == 16, "nvn_hm_get compares a 16-byte key as two words");
 static nvn_hmap g_dss = {.klen = sizeof(dss_key)};
