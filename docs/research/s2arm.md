@@ -1,6 +1,6 @@
 # S2Arm compared with this fork
 
-A study of what [S2Arm](https://github.com/jhaizhou-ops/S2Arm), another engine that started from nxnative's graphics code, has built since, and what this fork could adopt.
+A study of what [S2Arm](https://github.com/jhaizhou-ops/S2Arm), another engine that started from nxnative's graphics code, has built since, and what this fork could adopt. The other forks are in [forks.md](forks.md), and the smaller findings of both studies in [forks-leads.md](forks-leads.md).
 
 **Compared on 2026-12-28.** Everything below describes these commits, not later ones:
 
@@ -72,6 +72,7 @@ A *pipeline* is a small program Apple's compiler makes for each combination of s
 - **A result that points the other way:** when S2Arm packed on the phone itself, adding part of this work gained nothing in four runs and cost 409 s, because its recorded list already covered the opening ([`f8ebd7d8d`](https://github.com/jhaizhou-ops/S2Arm/commit/f8ebd7d8d7cad9b81b1069b38e1ba1858bd0b0f2)). The gain is real only for work that would otherwise be waited for. Ours waits for all of it.
 - **How to adopt:** the launcher reads the connected iPhone's model and iOS version and passes the matching chip name. nxnative lists the A20 Pro as `g19p`. The iPhone 18 Pro is probably the same chip; the engine's log on the phone names it. The archive must match the phone's major iOS version ([development.md: The pipeline archive made offline](../development.md#the-pipeline-archive-made-offline)).
 - **Watch out:** on an iPhone 18 Pro, Mario Kart 8 spent 151 s on its recorded list before this step even began. That list is prepared on the Mac only if a Mac version of the engine for that game exists at packing time ([development.md: The pipeline archive made offline](../development.md#the-pipeline-archive-made-offline)). The launcher has to arrange both parts.
+- **More evidence, storage and stability:** [forks.md, section 3.1](forks.md#31-prepare-graphics-code-for-the-connected-iphones-chip), with a small launcher change to start from.
 - **Test:** delete the app, install, and time the first start of Mario Kart 8 and Breath of the Wild with and without it. The log prints both waits.
 
 ### 3.2 "Play now": wait only for the opening
