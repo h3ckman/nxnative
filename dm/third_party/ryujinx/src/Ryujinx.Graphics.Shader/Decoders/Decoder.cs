@@ -757,6 +757,8 @@ namespace Ryujinx.Graphics.Shader.Decoders
                     InstName.Ald or InstName.Ldc or InstName.Ldg or InstName.Ldl or InstName.Lds or
                     InstName.Suld or InstName.SuldB or InstName.SuldD or InstName.SuldDB => 4,
                     InstName.Dadd or InstName.Dfma or InstName.Dmnmx or InstName.Dmul or InstName.F2f or InstName.I2f or InstName.Cs2r => 2,
+                    InstName.Atom => new InstAtom(op.RawOpCode).Size is AtomSize.U64 or AtomSize.S64 ? 2 : 1,
+                    InstName.Atoms => new InstAtoms(op.RawOpCode).AtomsSize is AtomsSize.U64 or AtomsSize.S64 ? 2 : 1,
                     _ => op.Props.HasFlag(InstProps.Tex) ? 4 : 1,
                 };
                 if ((op.Props.HasFlag(InstProps.Rd) && (uint)(register - (byte)op.RawOpCode) < (uint)width) ||

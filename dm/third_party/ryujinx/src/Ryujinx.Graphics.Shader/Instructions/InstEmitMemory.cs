@@ -18,6 +18,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             (Operand addrLow, Operand addrHigh) = Get40BitsAddress(context, new Register(op.SrcA, RegisterType.Gpr), op.E, sOffset);
 
+            if (IsAtomic64(op.Op, op.Size))
+            {
+                (Operand addrLow2, Operand addrHigh2) = Get40BitsAddress(context, new Register(op.SrcA, RegisterType.Gpr), op.E, sOffset + 4);
+
+                EmitAtomicOp64(context, StorageKind.GlobalMemory, op.Op, addrLow, addrHigh, addrLow2, addrHigh2, op.SrcB, op.Dest);
+                return;
+            }
+
             Operand value = GetSrcReg(context, op.SrcB);
 
             Operand res = EmitAtomicOp(context, StorageKind.GlobalMemory, op.Op, op.Size, addrLow, addrHigh, value);
@@ -74,6 +82,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
             };
 
             Operand id = Const(context.ResourceManager.SharedMemoryId);
+
+            if (IsAtomic64(op.AtomOp, size))
+            {
+                EmitAtomicOp64(context, StorageKind.SharedMemory, op.AtomOp, id, offset, id, context.IAdd(offset, Const(1)), op.SrcB, op.Dest);
+                return;
+            }
+
             Operand res = EmitAtomicOp(context, StorageKind.SharedMemory, op.AtomOp, size, id, offset, value);
 
             context.Copy(GetDest(op.Dest), res);
@@ -167,6 +182,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int sOffset = (op.Imm20 << 12) >> 12;
 
             (Operand addrLow, Operand addrHigh) = Get40BitsAddress(context, new Register(op.SrcA, RegisterType.Gpr), op.E, sOffset);
+
+            if (IsAtomic64((AtomOp)op.RedOp, op.RedSize))
+            {
+                (Operand addrLow2, Operand addrHigh2) = Get40BitsAddress(context, new Register(op.SrcA, RegisterType.Gpr), op.E, sOffset + 4);
+
+                EmitAtomicOp64(context, StorageKind.GlobalMemory, (AtomOp)op.RedOp, addrLow, addrHigh, addrLow2, addrHigh2, op.SrcB, RegisterConsts.RegisterZeroIndex);
+                return;
+            }
 
             EmitAtomicOp(context, StorageKind.GlobalMemory, (AtomOp)op.RedOp, op.RedSize, addrLow, addrHigh, GetDest(op.SrcB));
         }
@@ -268,6 +291,48 @@ namespace Ryujinx.Graphics.Shader.Instructions
             context.BranchIfTrue(lblRetry, context.ICompareNotEqual(found, expected));
 
             return found;
+        }
+
+        // nxnative: the 64-bit integer atomics that split into two 32-bit ones, the only width the translator's atomics on memory have. MIN, MAX and EXCH need both halves at once, so they
+        // stay with EmitAtomicOp, which logs them
+        private static bool IsAtomic64(AtomOp op, AtomSize type)
+        {
+            return type is AtomSize.U64 or AtomSize.S64 && op is AtomOp.Add or AtomOp.And or AtomOp.Or or AtomOp.Xor;
+        }
+
+        // nxnative: RED / ATOM / ATOMS on a 64-bit integer: the value is the register pair rb, rb | 1, the old one goes to rd, rd | 1 (RED: RZ). (l0, l1) and (h0, h1) address the low and the
+        // high word. ADD: the add whose low word wraps carries into the high word, so once every thread's two adds are done the sum is exact, whatever their order. The old value is exact when
+        // no other thread changes the pair in between: its halves are read by two atomics
+        private static void EmitAtomicOp64(
+            EmitterContext context,
+            StorageKind storageKind,
+            AtomOp op,
+            Operand l0,
+            Operand l1,
+            Operand h0,
+            Operand h1,
+            int rb,
+            int rd)
+        {
+            bool zero = rb == RegisterConsts.RegisterZeroIndex;
+            Operand low = zero ? Const(0) : context.Copy(GetSrcReg(context, rb));
+            Operand high = zero ? Const(0) : context.Copy(GetSrcReg(context, rb | 1));
+
+            Operand oldLow = EmitAtomicOp(context, storageKind, op, AtomSize.U32, l0, l1, low);
+
+            if (op == AtomOp.Add)
+            {
+                Operand carry = context.ICompareLessUnsigned(context.IAdd(oldLow, low), oldLow);
+                high = context.IAdd(high, context.ConditionalSelect(carry, Const(1), Const(0)));
+            }
+
+            Operand oldHigh = EmitAtomicOp(context, storageKind, op, AtomSize.U32, h0, h1, high);
+
+            if (rd != RegisterConsts.RegisterZeroIndex)
+            {
+                context.Copy(GetDest(rd), oldLow);
+                context.Copy(GetDest2(rd), oldHigh);
+            }
         }
 
         private static Operand EmitAtomicOp(
