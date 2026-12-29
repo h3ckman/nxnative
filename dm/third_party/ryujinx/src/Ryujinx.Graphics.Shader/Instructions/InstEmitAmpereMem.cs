@@ -641,6 +641,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 return;
             }
 
+            if (IsAtomic64(op, (AtomSize)x.Bits(73, 76)))
+            {
+                (Operand lo2, Operand hi2) = AGlobalAddress(context, x, 90, 64, 4, 71);
+
+                EmitAtomicOp64(context, StorageKind.GlobalMemory, op, lo, hi, lo2, hi2, x.Rb, RegisterConsts.RegisterZeroIndex);
+                return;
+            }
+
             EmitAtomicOp(context, StorageKind.GlobalMemory, op, (AtomSize)x.Bits(73, 76), lo, hi, Register(x.Rb, RegisterType.Gpr));
         }
 
@@ -650,6 +658,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
             AmpereOp x = new(context.CurrOp);
             (Operand lo, Operand hi) = AGlobalAddress(context, x, 70, 64, 0, 71);
             AtomOp op = (AtomOp)x.Bits(87, 91);
+
+            if (IsAtomic64(op, (AtomSize)x.Bits(73, 76)))
+            {
+                (Operand lo2, Operand hi2) = AGlobalAddress(context, x, 70, 64, 4, 71);
+
+                EmitAtomicOp64(context, StorageKind.GlobalMemory, op, lo, hi, lo2, hi2, x.Rb, x.Rd);
+                return;
+            }
+
             Operand value = x.Rb >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(x.Rb, RegisterType.Gpr);
 
             Operand res = op is AtomOp.Inc or AtomOp.Dec && x.Bits(73, 75) is 0 or 1
@@ -801,6 +818,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 Operand prev = context.AtomicCompareAndSwap(StorageKind.SharedMemory, id, offset, cur, next);
                 context.BranchIfFalse(loop, context.ICompareEqual(prev, cur));
                 ASet(context, x, cur);
+                return;
+            }
+
+            if (IsAtomic64(op, (AtomSize)x.Bits(73, 76)))
+            {
+                EmitAtomicOp64(context, StorageKind.SharedMemory, op, id, offset, id, context.IAdd(offset, Const(1)), x.Rb, x.Rd);
                 return;
             }
 

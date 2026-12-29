@@ -1466,6 +1466,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_ampere_alu.py HalfRed`: the translator no longer logs the type, and its own kernel on the Mac's GPU, 1,024 threads adding (1.0, 0.5) into one storage word, ends exactly at (1024.0, 512.0), and one thread adding (3.0, 1.5) to (2048.0, 2048.0) gives (2052.0, 2050.0), which rounding toward zero would make (2050.0, 2048.0); with the translator before the fix the word does not change.
 - **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md): `be71d8f78b52e62f` and `e5f7ed151822e560`, 24 adds each (48 log lines in the build). Layer 1400: the blots on melting muck are gone on the Mac.
 
+### 64-bit integer atomics in storage and shared memory
+
+- **Symptom:** a pass that sums or marks 64-bit values in a buffer leaves them unchanged. The build log has `Invalid reduction type: U64` or `S64`. S2Arm's one report was a black screen after a cutscene in [Pokémon Scarlet](../../dm/games/0100A3D008C5C000/README.md) ([`eeb1e83b7`](https://github.com/jhaizhou-ops/S2Arm/commit/eeb1e83b7cd03763df9750b71d9b55273aed09dd)); it was not reproduced there or here.
+- **Cause:** RED, ATOM and ATOMS (Maxwell), RED, ATOMG and ATOMS (Ampere) take a 64-bit integer from a register pair with type 2 (.U64) or 5 (.S64; 3 in Maxwell's ATOMS). `EmitAtomicOp` has 32-bit integer cases only: it logged the type, left memory alone and gave 0.
+- **Fix:** `InstEmitMemory.cs` `EmitAtomicOp64`: ADD, AND, OR and XOR are two 32-bit atomics, on the low word, then on the high one. ADD's carry goes into the high word's add; exactly the adds whose low word wraps carry, so the sum is exact once all threads are done, whatever their order. The old value (Rd, Rd + 1) is exact when no other thread changes the pair between the two atomics. MIN, MAX and EXCH need both halves at once and keep the log line. A chain change.
+- **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_ampere_alu.py WideAtomics` and `test_dmsh_maxwell_wide_atomics.py`: every form is two atomics, and on the Mac's GPU carries, 1,024 threads adding into one pair, the logic operations, the old value and RZ match Python's 64-bit results. All 29,651 shaders of [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md) translate to the same bytes as before.
+- **Found on:** no local game: read in the code while comparing with S2Arm.
+
 ### A float atomic add's retry flag survives the rewrite
 
 - **Symptom:** a shader that reads a float-add loop's retry flag after the loop has an undeclared identifier after the native-atomic rewrite.

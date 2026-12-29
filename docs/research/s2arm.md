@@ -13,7 +13,7 @@ A study of what [S2Arm](https://github.com/jhaizhou-ops/S2Arm), another engine t
 
 The code was only read. Nothing was built, run or measured for this page.
 
-**Since then:** three of the four bugs are fixed on `custom`: [picture copies](../reference/rendering.md#copies-a-blit-cannot-do-drawn), [the depth-settings cache](../reference/rendering.md#depth-stencil-states-keyed-by-what-metal-gets) and [one-sample textures](../reference/rendering.md#textures-of-0-and-1-samples-over-the-same-storage). Sections 1 to 3 describe the code before those fixes. Still open: 64-bit shader math ([3.7](#37-bug-in-ours-shader-math-that-is-thrown-away)).
+**Since then:** the four bugs are fixed on `custom`: [picture copies](../reference/rendering.md#copies-a-blit-cannot-do-drawn), [the depth-settings cache](../reference/rendering.md#depth-stencil-states-keyed-by-what-metal-gets), [one-sample textures](../reference/rendering.md#textures-of-0-and-1-samples-over-the-same-storage) and [64-bit shader math](../reference/shaders.md#64-bit-integer-atomics-in-storage-and-shared-memory). Sections 1 to 3 describe the code before those fixes. Still open: the shading-rate value in [3.7](#37-bug-in-ours-shader-math-that-is-thrown-away).
 
 Contents: [the answer](#1-the-answer), [what to adopt](#2-what-to-adopt-ranked), [the top 15](#3-the-top-15-in-detail), [the hybrid question](#4-should-the-fork-become-a-hybrid), [what not to take](#5-what-not-to-take-and-what-ours-does-better), [coverage](#6-coverage).
 
@@ -118,7 +118,7 @@ Games copy one image into another all the time, often changing size or format.
 
 ### 3.7 Bug in ours: shader math that is thrown away
 
-- **Ours (read):** for 64-bit "add to shared memory" operations, the translator logs `Invalid reduction type` and returns zero ([InstEmitMemory.cs:273](../../dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMemory.cs#L273); upstream is the same).
+- **Ours (read):** for 64-bit "add to shared memory" operations, the translator logs `Invalid reduction type` and returns zero (`EmitAtomicOp` in [InstEmitMemory.cs](../../dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMemory.cs); upstream is the same).
 - **S2Arm** splits them into two 32-bit steps ([`eeb1e83b7`](https://github.com/jhaizhou-ops/S2Arm/commit/eeb1e83b7cd03763df9750b71d9b55273aed09dd)). It saw this as a black screen after a cutscene in one player's report, but did not reproduce it. The minimum, maximum and exchange forms stay unsupported.
 - **Second fix for the same rebuild:** a Switch 2 value for the shading rate reads as 0 in ours, because unknown values fall through to zero ([InstEmitMove.cs:209](../../dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMove.cs#L209)). S2Arm returns "full rate", which fixed a washed-out menu in one game ([`5c9ebef25`](https://github.com/jhaizhou-ops/S2Arm/commit/5c9ebef25bdd90b38d837b7b84a6a07120760d8e)).
 - **Rare:** in the one game S2Arm checked, 0 of 8,881 shaders changed. This is a correctness fix, not a speed gain.
