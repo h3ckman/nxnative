@@ -683,6 +683,11 @@ check_t_copy_view_format: t_copy_view_format
 	MTL_DEBUG_LAYER=1 ./t_copy_view_format 0
 	MTL_DEBUG_LAYER=1 ./t_copy_view_format 1
 	MTL_DEBUG_LAYER=1 ./t_copy_view_format 2
+t_copy_draw: $(OBJ_DIR)/t/t_copy_draw.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_copy_draw
+check_t_copy_draw: t_copy_draw   # a process per case: Metal's validation aborts the one that breaks a rule, and the rest still run
+	@n=$$(./t_copy_draw count) && seq 0 $$((n - 1)) | MTL_DEBUG_LAYER=1 xargs -P 4 -I N sh -c './t_copy_draw N || exit 1'
 t_initial_uncached: $(OBJ_DIR)/t/t_initial_uncached.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_initial_uncached: RUN_ENV = MTL_DEBUG_LAYER=1
